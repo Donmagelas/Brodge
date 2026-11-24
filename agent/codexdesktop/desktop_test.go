@@ -1252,18 +1252,90 @@ func TestNativeAnswerAckAloneNeverResolves(t *testing.T) {
 	}
 }
 func TestUnknownProtocolVersionFailsBeforeSend(t *testing.T) {
+	for _, version := range []int{12, 14, 999} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			f, socket := newFake(t)
+			f.mu.Lock()
+			f.version = version
+			f.mu.Unlock()
+			_, err := attachIPC(context.Background(), socket, "T1", 100*time.Millisecond)
+			if err == nil {
+				t.Fatal("unknown version accepted")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.starts != 0 {
+				t.Fatal("sent on unknown protocol")
+			}
+		})
+	}
+}
+
+func TestCUJ_StreamV13ResumesQueuedMessageWithoutResending(t *testing.T) {
 	f, socket := newFake(t)
-	f.mu.Lock()
-	f.version = 12
-	f.mu.Unlock()
-	_, err := attachIPC(context.Background(), socket, "T1", 100*time.Millisecond)
-	if err == nil {
-		t.Fatal("unknown version accepted")
+	a := testAgent(t, socket)
+	p := &fakePlatform{}
+	m := incoming("A", "DM", "pending", "continue")
+	if err := a.store.bind(originKey(*m.ConversationOrigin), "T1"); err != nil {
+		t.Fatal(err)
+	}
+	accept(t, a, p, m)
+	var clientMessage string
+	if err := a.store.db.QueryRow(`SELECT client_message FROM jobs`).Scan(&clientMessage); err != nil {
+		t.Fatal(err)
+	}
+	for _, blocked := range []struct {
+		version  int
+		provider any
+		want     string
+	}{
+		{12, nil, "unsupported-state-or-owner-lost"},
+		{13, wire{"type": "model-provider"}, "desktop-provider-blocked"},
+	} {
+		f.mu.Lock()
+		f.version = blocked.version
+		f.states["T1"]["providerBlock"] = blocked.provider
+		f.mu.Unlock()
+		step(t, a)
+		if count(t, a.store, `SELECT count(*) FROM jobs WHERE state='queued' AND error=? AND client_message=? AND turn=''`, blocked.want, clientMessage) != 1 {
+			t.Fatalf("queued message lost or submitted for stream v%d", blocked.version)
+		}
+		f.mu.Lock()
+		starts := f.starts
+		f.mu.Unlock()
+		if starts != 0 {
+			t.Fatal("submitted before Desktop was ready")
+		}
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.starts != 0 {
-		t.Fatal("sent on unknown protocol")
+	f.states["T1"]["providerBlock"] = nil
+	f.dropStart = true
+	f.mu.Unlock()
+	step(t, a)
+	if err := a.store.recover(); err != nil {
+		t.Fatal(err)
+	}
+	accept(t, a, p, m) // IM redelivery must keep the original durable job.
+	step(t, a)
+	if count(t, a.store, `SELECT count(*) FROM jobs WHERE state='running' AND client_message=? AND turn='turn1'`, clientMessage) != 1 {
+		t.Fatal("lost start acknowledgement did not reconcile")
+	}
+	f.finish("T1", "restored", false)
+	f.mu.Lock()
+	f.states["T1"]["providerBlock"] = wire{"type": "model-provider"}
+	f.mu.Unlock()
+	step(t, a) // A provider block must not prevent observing an existing result.
+	step(t, a)
+	f.mu.Lock()
+	starts := f.starts
+	f.mu.Unlock()
+	if starts != 1 || count(t, a.store, `SELECT count(*) FROM jobs`) != 1 || count(t, a.store, `SELECT count(*) FROM jobs WHERE state='finished'`) != 1 {
+		t.Fatal("recovered message was lost or submitted more than once")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.sent) != 1 || p.sent[0].o.MessageID != m.MessageID || p.sent[0].uuid == "" || p.sent[0].text != "restored" {
+		t.Fatalf("result was not delivered once to the original message: %#v", p.sent)
 	}
 }
 func TestSocketPermissionsAndFraming(t *testing.T) {

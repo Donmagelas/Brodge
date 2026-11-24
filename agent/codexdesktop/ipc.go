@@ -351,7 +351,9 @@ func (a *attachment) observe(m wire) {
 	}
 	change := obj(p["change"])
 	revision, ok := change["revision"].(float64)
-	if m["version"] != float64(11) || !ok || revision < 0 || revision != float64(int64(revision)) {
+	// Verified Desktop snapshots use v11 or v13; start-turn remains v2.
+	// Keep rejecting unverified versions instead of accepting a version range.
+	if (m["version"] != float64(11) && m["version"] != float64(13)) || !ok || revision < 0 || revision != float64(int64(revision)) {
 		a.invalid = true
 		return
 	}

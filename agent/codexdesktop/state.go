@@ -88,6 +88,9 @@ func idle(state wire, thread string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if state["providerBlock"] != nil {
+		return false, fmt.Errorf("desktop-provider-blocked")
+	}
 	if str(state["resumeState"]) != "resumed" || len(list(state["requests"])) > 0 || state["threadGoal"] != nil {
 		return false, nil
 	}

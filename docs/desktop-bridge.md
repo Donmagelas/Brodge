@@ -85,7 +85,7 @@ SQLite：`.state/desktop/desktop/bridge.sqlite`，WAL + synchronous FULL。应�
 
 ## 当前边界
 
-- IPC 为未公开稳定承诺的版本限定协议：initialize 0、owner 1、history 1、start 2、stream 11。未知版本停止，无降级/CLI/app-server 回退。
+- IPC 为未公开稳定承诺的版本限定协议：initialize 0、owner 1、history 1、start 2、stream 11 或 13。配置名仍沿用 `local-v11-start-v2`，无需修改已有配置。Desktop 存在 `providerBlock` 时消息保留排队，不启动新回合；已有回合仍可核对结果。未经验证的版本停止，无降级/CLI/app-server 回退。
 - 基础会话绑定、文字提交、结果、普通追问、持久队列和错误/恢复有本机离线测试；不等于真实 Desktop/飞书闭环。
 - 新适配器在本机现有 Desktop socket 的初始化、指定测试会话的历史读取，以及三轮真实私聊问答已通过。2026-10-09 的真实测试返回“已记住青松47”→“青松47”→“青松48”；三个回合均来自用户指定的同一 Desktop 会话，回复经飞书官方消息读取 API 回查一致，用户逐轮确认收到。正式桥接程序重启后仍沿用同一绑定。此证据仅覆盖该私聊与该测试会话。
 - completed 与错误分别读取，错误/过滤/流中断不报任务成功。正常结束只报告输出，不证明工作成果正确。
