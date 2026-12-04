@@ -215,37 +215,37 @@ func (a *Agent) rejectMedia(app, tenant, message, source, platform string, cause
 	}
 	return tx.Commit()
 }
-func (a *Agent) turnInput(j job) ([]any, []any, error) {
+
+// turnInput is the queued message: the text with one line per attachment,
+// followed by each image as a native image input.
+func (a *Agent) turnInput(j job) ([]codexInput, error) {
 	var encoded string
 	if err := a.store.db.QueryRow(`SELECT media FROM jobs WHERE id=?`, j.ID).Scan(&encoded); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	var media []core.ConversationMedia
 	if err := json.Unmarshal([]byte(encoded), &media); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	prompt := j.Prompt
-	attachments := []any{}
-	images := []any{}
+	var images []codexInput
 	for _, m := range media {
 		data, err := readMedia(m.Path)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != m.SHA256 {
-			return nil, nil, fmt.Errorf("media-snapshot-changed")
+		if digest(data) != m.SHA256 {
+			return nil, fmt.Errorf("media-snapshot-changed")
 		}
-		attachments = append(attachments, wire{"label": m.Name, "path": m.Path, "fsPath": m.Path, "isImageAttachment": m.Kind == "image"})
 		prompt += "\n附件 " + marshal(m.Name) + "：" + marshal(m.Path)
 		if m.Kind == "image" {
-			images = append(images, wire{"type": "localImage", "path": m.Path})
+			images = append(images, codexInput{Type: "localImage", Path: m.Path})
 		}
 	}
 	if prompt == "" {
 		prompt = "请查看收到的图片或附件。"
 	}
-	return append([]any{wire{"type": "text", "text": prompt, "text_elements": []any{}}}, images...), attachments, nil
+	return append([]codexInput{{Type: "text", Text: prompt}}, images...), nil
 }
 
 // Keep output snapshots and exact upload keys in the existing durable outbox.

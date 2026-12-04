@@ -48,7 +48,7 @@ func defaultConfig() (string, error) {
 	if _, err = rand.Read(b[:]); err != nil {
 		return "", err
 	}
-	cfg := config.Config{DataDir: root, Language: "zh", Management: config.ManagementConfig{Enabled: true, Port: 18789, Token: hex.EncodeToString(b[:])}, Projects: []config.ProjectConfig{{Name: "desktop", Agent: config.AgentConfig{Type: "codex-desktop", Options: map[string]any{"protocol": "local-v11-start-v2", "allowed_threads": []string{}}}}}}
+	cfg := config.Config{DataDir: root, Language: "zh", Management: config.ManagementConfig{Enabled: true, Port: 18789, Token: hex.EncodeToString(b[:])}, Projects: []config.ProjectConfig{{Name: "desktop", Agent: config.AgentConfig{Type: "codex-desktop", Options: map[string]any{"allowed_threads": []string{}}}}}}
 	var buf bytes.Buffer
 	if err = toml.NewEncoder(&buf).Encode(cfg); err != nil {
 		return "", err

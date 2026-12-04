@@ -70,13 +70,8 @@ func (a *Agent) consumeInbox(ctx context.Context) error {
 			validationError = a.i18n.T(core.MsgDesktopBindUsage)
 		} else if command == "/switch" && !a.store.linked(key, validatedThread) {
 			validationError = a.i18n.T(core.MsgDesktopAllowed)
-		} else {
-			at, e := a.attach(ctx, a.socket, validatedThread, a.timeout)
-			if e != nil {
-				validationError = a.i18n.T(core.MsgDesktopOffline)
-			} else {
-				at.c.abort(fmt.Errorf("detached"))
-			}
+		} else if a.codex.checkThread(ctx, validatedThread) != nil {
+			validationError = a.i18n.T(core.MsgDesktopOffline)
 		}
 	}
 	tx, err := a.store.db.Begin()
@@ -199,10 +194,10 @@ func (a *Agent) consumeInbox(ctx context.Context) error {
 func (a *Agent) acceptText(tx *sql.Tx, o core.ConversationOrigin, key, source, platform, thread string, revision int, body string, media []core.ConversationMedia, reply func(string) error) error {
 	// Normal replies can follow a recorded bot message. Topic parent/root is
 	// ambiguous and cannot identify a nested reply; ordinary text uses binding.
-	replyJob, replyKind := "", ""
+	replyJob := ""
 	if o.ParentID != "" && o.ThreadID == "" && o.RootID == "" {
 		var targetSource string
-		err := tx.QueryRow(`SELECT job,source,kind FROM outbox WHERE message=? AND state='sent'`, o.ParentID).Scan(&replyJob, &targetSource, &replyKind)
+		err := tx.QueryRow(`SELECT job,source FROM outbox WHERE message=? AND state='sent'`, o.ParentID).Scan(&replyJob, &targetSource)
 		if err == nil {
 			var target core.ConversationOrigin
 			if err = json.Unmarshal([]byte(targetSource), &target); err != nil {
@@ -222,100 +217,6 @@ func (a *Agent) acceptText(tx *sql.Tx, o core.ConversationOrigin, key, source, p
 			return err
 		}
 	}
-	query := `SELECT q.job,q.request,q.body,q.answers,q.state FROM questions q JOIN jobs j ON j.id=q.job WHERE j.origin=? AND j.thread=? AND j.state='waiting' AND q.state IN ('pending','ready','dispatch','uncertain')`
-	args := []any{key, thread}
-	if replyJob != "" {
-		query += ` AND j.id=?`
-		args = append(args, replyJob)
-	}
-	rows, err := tx.Query(query, args...)
-	if err != nil {
-		return err
-	}
-	type pending struct{ job, request, body, answers, state string }
-	var questions []pending
-	for rows.Next() {
-		var p pending
-		if err = rows.Scan(&p.job, &p.request, &p.body, &p.answers, &p.state); err != nil {
-			rows.Close()
-			return err
-		}
-		questions = append(questions, p)
-	}
-	rows.Close()
-	if len(questions) > 1 {
-		return reply(a.i18n.T(core.MsgDesktopMultiple))
-	}
-	if len(questions) == 1 {
-		q := questions[0]
-		if !a.nativeAnswers {
-			return reply(a.i18n.T(core.MsgDesktopNativeDisabled))
-		}
-		if q.state != "pending" {
-			return reply(a.i18n.T(core.MsgDesktopAnswerPending))
-		}
-		var request wire
-		if err = json.Unmarshal([]byte(q.body), &request); err != nil {
-			return err
-		}
-		var answers map[string][]string
-		if q.answers != "" {
-			if err = json.Unmarshal([]byte(q.answers), &answers); err != nil {
-				return err
-			}
-		}
-		if answers == nil {
-			answers = map[string][]string{}
-		}
-		all := list(obj(request["params"])["questions"])
-		var next wire
-		for _, v := range all {
-			question := obj(v)
-			if _, exists := answers[str(question["id"])]; !exists {
-				next = question
-				break
-			}
-		}
-		if next == nil {
-			return reply(a.i18n.T(core.MsgDesktopStale))
-		}
-		if replyKind != "" && strings.HasPrefix(replyKind, "question:") && replyKind != "question:"+q.request+":"+str(next["id"]) && !strings.HasPrefix(replyKind, "question:"+q.request+":"+str(next["id"])+":part:") {
-			return reply(a.i18n.T(core.MsgDesktopStale))
-		}
-		answer := strings.TrimSpace(body)
-		for i, v := range list(next["options"]) {
-			option := obj(v)
-			if answer == fmt.Sprint(i+1) || answer == str(option["label"]) {
-				answer = str(option["label"])
-				break
-			}
-		}
-		answers[str(next["id"])] = []string{answer}
-		newState := "pending"
-		if len(answers) == len(all) {
-			newState = "ready"
-		}
-		if _, err = tx.Exec(`UPDATE questions SET answers=?,state=? WHERE job=? AND request=? AND state='pending'`, marshal(answers), newState, q.job, q.request); err != nil {
-			return err
-		}
-		if newState == "pending" {
-			for _, v := range all {
-				question := obj(v)
-				if _, exists := answers[str(question["id"])]; !exists {
-					return a.store.output(tx, q.job, "question:"+q.request+":"+str(question["id"]), source, platform, questionText(question))
-				}
-			}
-		}
-		return nil // The persisted reaction acknowledges an accepted answer.
-	}
-	// A reply to a resolved native question never becomes a new user turn.
-	if strings.HasPrefix(replyKind, "question:") {
-		return reply(a.i18n.T(core.MsgDesktopQuestionEnded))
-	}
-	id := uuid.NewString()
-	_, err = tx.Exec(`INSERT INTO jobs(id,origin,source,platform,thread,revision,prompt,client_message,state,media) VALUES(?,?,?,?,?,?,?,?,'queued',?)`, id, key, source, platform, thread, revision, body, uuid.NewString(), marshalMedia(media))
-	if err != nil {
-		return err
-	}
-	return nil
+	_, err := tx.Exec(`INSERT INTO jobs(id,origin,source,platform,thread,revision,prompt,client_message,state,media) VALUES(?,?,?,?,?,?,?,?,'queued',?)`, uuid.NewString(), key, source, platform, thread, revision, body, uuid.NewString(), marshalMedia(media))
+	return err
 }

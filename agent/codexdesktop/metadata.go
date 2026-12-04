@@ -15,7 +15,10 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
-type threadMetadata struct{ title, query string }
+type threadMetadata struct {
+	title, query string
+	modified     time.Time // last write to the conversation's history file
+}
 type queryPreview struct {
 	size     int64
 	modified time.Time
@@ -148,12 +151,14 @@ func readDesktopMetadata(ctx context.Context, root string, ids []string, cache m
 		m := threadMetadata{title: previewText(name, 100)}
 		// Read only the rollout referenced by this known thread, within Desktop's
 		// history directories. Never follow an arbitrary path or inspect auth files.
-		if cache != nil && historyPath(root, path) {
+		if historyPath(root, path) {
 			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				m.modified = info.ModTime()
 				old, ok := cache[path]
+				// Callers without a preview cache only need the write time.
 				if ok && old.size == info.Size() && old.modified.Equal(info.ModTime()) {
 					m.query = old.text
-				} else {
+				} else if cache != nil {
 					if text, err := lastUserQuery(ctx, path, info.Size()); err == nil {
 						m.query = previewText(text, 240)
 						cache[path] = queryPreview{info.Size(), info.ModTime(), m.query}

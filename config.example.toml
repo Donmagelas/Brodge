@@ -13,10 +13,9 @@ name = "desktop"
 [projects.agent]
 type = "codex-desktop"
 [projects.agent.options]
-protocol = "local-v11-start-v2"
 allowed_threads = ["REPLACE_WITH_AUTHORIZED_DESKTOP_THREAD_ID"]
-native_answers = false
-# socket = "/Users/your-user/.codex/ipc/ipc.sock"
+# The codex program bundled with the installed Desktop is used by default.
+# codex = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 
 # Omit platforms while using Web to create and pair an application.
 # Activate forwarding with local credentials and the verified creator identity.

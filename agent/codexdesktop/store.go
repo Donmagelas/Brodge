@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 	"github.com/google/uuid"
@@ -21,15 +22,29 @@ CREATE TABLE IF NOT EXISTS binding_threads (origin TEXT NOT NULL,thread TEXT NOT
 INSERT OR IGNORE INTO binding_threads SELECT origin,thread FROM bindings;
 CREATE TABLE IF NOT EXISTS inbox (app TEXT,tenant TEXT,message TEXT,source TEXT NOT NULL,key TEXT NOT NULL,platform TEXT NOT NULL,body TEXT NOT NULL,state TEXT NOT NULL,bound_thread TEXT NOT NULL DEFAULT '',bound_revision INTEGER NOT NULL DEFAULT 0,after_binding TEXT NOT NULL DEFAULT '',PRIMARY KEY(app,tenant,message));
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY,origin TEXT NOT NULL,source TEXT NOT NULL,platform TEXT NOT NULL,thread TEXT NOT NULL,revision INTEGER NOT NULL,prompt TEXT NOT NULL,client_message TEXT NOT NULL UNIQUE,turn TEXT NOT NULL DEFAULT '',state TEXT NOT NULL,owner TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '');
-CREATE UNIQUE INDEX IF NOT EXISTS active_thread ON jobs(thread) WHERE state IN ('claimed','dispatch','running','waiting','uncertain');
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY,job TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,platform TEXT NOT NULL,body TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'ready',message TEXT NOT NULL DEFAULT '',first_attempt INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,UNIQUE(job,kind));
-CREATE TABLE IF NOT EXISTS questions (job TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',answers TEXT NOT NULL DEFAULT '',PRIMARY KEY(job,request));
+`
+
+// Jobs from the Desktop IPC transport continue on the queue transport. Their
+// client message IDs already identify the Desktop turn, so nothing is resent.
+// After a message enters Codex's queue, Codex orders the conversation; only
+// one message per conversation can be between "submitting" and "queued".
+// Creations sent before send times were recorded get a full ten minutes to be
+// found from now.
+const transportMigration = `
+UPDATE jobs SET state='queued',owner='' WHERE state='claimed';
+UPDATE jobs SET state='submit_unknown' WHERE state IN ('dispatch','uncertain');
+UPDATE jobs SET state='running' WHERE state='waiting';
+UPDATE jobs SET submitted=CAST(strftime('%s','now') AS INTEGER) WHERE submitted=0 AND state IN ('create_sending','create_verifying','create_uncertain');
+DROP INDEX IF EXISTS active_thread;
+CREATE UNIQUE INDEX IF NOT EXISTS submitting_thread ON jobs(thread) WHERE state IN ('submitting','submit_unknown');
 `
 
 type store struct{ db *sql.DB }
 type job struct {
-	ID, Origin, Source, Platform, Thread, Prompt, ClientMessage, Turn, State, Owner, Error string
-	Revision                                                                               int
+	ID, Origin, Source, Platform, Thread, Prompt, ClientMessage, Turn, State, Error string
+	Revision                                                                        int
+	Submitted                                                                       int64
 }
 
 func openStore(path string) (*store, error) {
@@ -64,7 +79,7 @@ func openStore(path string) (*store, error) {
 		db.Close()
 		return nil, err
 	}
-	for _, column := range []struct{ table, name, fallback string }{{"inbox", "media", "[]"}, {"jobs", "media", "[]"}, {"jobs", "creation_seen", ""}} {
+	for _, column := range []struct{ table, name, definition string }{{"inbox", "media", "TEXT NOT NULL DEFAULT '[]'"}, {"jobs", "media", "TEXT NOT NULL DEFAULT '[]'"}, {"jobs", "creation_seen", "TEXT NOT NULL DEFAULT ''"}, {"jobs", "submitted", "INTEGER NOT NULL DEFAULT 0"}} {
 		table := column.table
 		rows, e := db.Query("PRAGMA table_info(" + table + ")")
 		if e != nil {
@@ -89,11 +104,15 @@ func openStore(path string) (*store, error) {
 			return nil, e
 		}
 		if !found {
-			if _, e = db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column.name + " TEXT NOT NULL DEFAULT '" + column.fallback + "'"); e != nil {
+			if _, e = db.Exec("ALTER TABLE " + table + " ADD COLUMN " + column.name + " " + column.definition); e != nil {
 				db.Close()
 				return nil, e
 			}
 		}
+	}
+	if _, err = db.Exec(transportMigration); err != nil {
+		db.Close()
+		return nil, err
 	}
 	// Retire old progress notifications when upgrading; history remains intact.
 	if _, err = db.Exec(`UPDATE outbox SET state='skipped' WHERE kind IN ('accepted','running') AND state='ready'`); err != nil {
@@ -187,23 +206,43 @@ func (s *store) ingest(p core.Platform, msg *core.Message) error {
 }
 func scanJob(row interface{ Scan(...any) error }) (job, error) {
 	var j job
-	err := row.Scan(&j.ID, &j.Origin, &j.Source, &j.Platform, &j.Thread, &j.Revision, &j.Prompt, &j.ClientMessage, &j.Turn, &j.State, &j.Owner, &j.Error)
+	err := row.Scan(&j.ID, &j.Origin, &j.Source, &j.Platform, &j.Thread, &j.Revision, &j.Prompt, &j.ClientMessage, &j.Turn, &j.State, &j.Error, &j.Submitted)
 	return j, err
 }
 
-const jobCols = `id,origin,source,platform,thread,revision,prompt,client_message,turn,state,owner,error`
+const jobCols = `id,origin,source,platform,thread,revision,prompt,client_message,turn,state,error,submitted`
 
-func (s *store) claim(owner string) (job, error) {
+// claim takes the oldest message of a conversation for submission. Messages of
+// one conversation enter Codex's queue in the order Brodge received them.
+func (s *store) claim(skip map[string]bool) (job, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return job{}, err
 	}
 	defer tx.Rollback()
-	j, err := scanJob(tx.QueryRow(`SELECT ` + jobCols + ` FROM jobs j WHERE state='queued' AND NOT EXISTS(SELECT 1 FROM jobs active WHERE active.thread=j.thread AND active.state IN ('claimed','dispatch','running','waiting','uncertain')) ORDER BY rowid LIMIT 1`))
+	rows, err := tx.Query(`SELECT ` + jobCols + ` FROM jobs j WHERE state='queued' AND NOT EXISTS(SELECT 1 FROM jobs prior WHERE prior.thread=j.thread AND (prior.state IN ('submitting','submit_unknown') OR (prior.state='queued' AND prior.rowid<j.rowid))) ORDER BY rowid`)
+	if err != nil {
+		return job{}, err
+	}
+	var j job
+	found := false
+	for rows.Next() && !found {
+		if j, err = scanJob(rows); err != nil {
+			rows.Close()
+			return j, err
+		}
+		found = !skip[j.ID]
+	}
+	err = rows.Err()
+	rows.Close()
 	if err != nil {
 		return j, err
 	}
-	result, err := tx.Exec(`UPDATE jobs SET state='claimed',owner=? WHERE id=? AND state='queued'`, owner, j.ID)
+	if !found {
+		return j, sql.ErrNoRows
+	}
+	j.Submitted = time.Now().Unix()
+	result, err := tx.Exec(`UPDATE jobs SET state='submitting',submitted=?,error='' WHERE id=? AND state='queued'`, j.Submitted, j.ID)
 	if err != nil {
 		return j, err
 	}
@@ -211,13 +250,43 @@ func (s *store) claim(owner string) (job, error) {
 	if n != 1 {
 		return j, fmt.Errorf("claim-lost")
 	}
-	j.State = "claimed"
-	j.Owner = owner
+	j.State = "submitting"
 	return j, tx.Commit()
 }
 func (s *store) recover() error {
-	_, err := s.db.Exec(`UPDATE jobs SET state=CASE WHEN state='claimed' THEN 'queued' ELSE 'uncertain' END,owner='' WHERE state IN ('claimed','dispatch'); UPDATE jobs SET state='create_failed',error='interrupted-before-send' WHERE state='create_preparing'; UPDATE jobs SET state='create_uncertain',error='creation-send-outcome-unknown' WHERE state='create_sending'; UPDATE questions SET state='uncertain' WHERE state='dispatch'; UPDATE outbox SET state='uncertain' WHERE state='sending'`)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Brodge stopped while preparing a draft, before any key was sent.
+	rows, err := tx.Query(`SELECT ` + jobCols + ` FROM jobs WHERE state='create_preparing'`)
+	if err != nil {
+		return err
+	}
+	var interrupted []job
+	for rows.Next() {
+		j, e := scanJob(rows)
+		if e != nil {
+			rows.Close()
+			return e
+		}
+		interrupted = append(interrupted, j)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, j := range interrupted {
+		if err = s.output(tx, j.ID, noticeCreationFailed, j.Source, j.Platform, "Brodge 在准备新建会话时停止了，这条消息没有发出。请在 Brodge 点重试创建。"); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(`UPDATE jobs SET state='submit_unknown' WHERE state='submitting'; UPDATE jobs SET state='create_failed',error='interrupted-before-send' WHERE state='create_preparing'; UPDATE jobs SET state='create_verifying',error='creation-send-outcome-unknown' WHERE state='create_sending'; UPDATE outbox SET state='uncertain' WHERE state='sending'`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 func (s *store) output(tx *sql.Tx, id, kind, source, platform, text string) error {
 	parts := renderedReplyParts(text)

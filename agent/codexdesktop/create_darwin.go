@@ -6,10 +6,11 @@ package codexdesktop
 #cgo LDFLAGS: -framework AppKit -framework ApplicationServices
 #include <stdlib.h>
 #include <stdint.h>
-uintptr_t brodgePrepareDraft(const char *, const char *, char **);
-char *brodgeSubmitDraft(uintptr_t, char **);
+uintptr_t brodgePrepareDraft(const char *, char **);
+int brodgeSubmitDraft(uintptr_t, char **);
 void brodgeCloseDraft(uintptr_t);
 int brodgeAccessibilityGranted(void);
+void brodgeRequestAccessibility(void);
 char *brodgeInspectComposer(char **);
 */
 import "C"
@@ -18,11 +19,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
+	"net/url"
+	"os/exec"
 	"path/filepath"
 	"unsafe"
-
-	"github.com/chenhg5/cc-connect/core"
 )
 
 type nativeDraft struct{ handle C.uintptr_t }
@@ -52,31 +52,32 @@ func inspectDesktopComposer(ctx context.Context) (any, error) {
 	return result, ctx.Err()
 }
 
-func prepareDesktopDraft(ctx context.Context, text string, media []core.ConversationMedia) (desktopDraft, error) {
+// prepareDesktopDraft opens Desktop's new-chat page with the text in its
+// composer and waits until that exact draft is visible. Opening the link
+// brings Desktop to the front; nothing is sent.
+func prepareDesktopDraft(ctx context.Context, text string) (desktopDraft, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	root := os.Getenv("CODEX_HOME")
-	if root == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		root = filepath.Join(home, ".codex")
+	root, err := desktopStateRoot()
+	if err != nil {
+		return nil, err
 	}
 	if err := checkCreationKeymap(filepath.Join(root, "keybindings.json")); err != nil {
 		return nil, err
 	}
-	paths := []string{}
-	for _, m := range media {
-		paths = append(paths, m.Path)
+	if !desktopAccessibilityGranted() {
+		C.brodgeRequestAccessibility()
+		return nil, fmt.Errorf("请在 macOS 系统设置 → 隐私与安全性 → 辅助功能中允许 Brodge，然后在 Web 重试创建")
 	}
-	encoded, _ := json.Marshal(paths)
-	prompt, files := C.CString(text), C.CString(string(encoded))
+	link := "codex://new?" + url.Values{"prompt": {text}}.Encode()
+	if err := exec.CommandContext(ctx, "/usr/bin/open", "-b", "com.openai.codex", link).Run(); err != nil {
+		return nil, fmt.Errorf("desktop-new-chat-link-failed: %w", err)
+	}
+	prompt := C.CString(text)
 	defer C.free(unsafe.Pointer(prompt))
-	defer C.free(unsafe.Pointer(files))
 	var message *C.char
-	h := C.brodgePrepareDraft(prompt, files, &message)
+	h := C.brodgePrepareDraft(prompt, &message)
 	if message != nil {
 		defer C.free(unsafe.Pointer(message))
 		return nil, fmt.Errorf("%s", C.GoString(message))
@@ -87,22 +88,24 @@ func prepareDesktopDraft(ctx context.Context, text string, media []core.Conversa
 	return &nativeDraft{h}, nil
 }
 
-func (d *nativeDraft) Submit(ctx context.Context) (string, error) {
+func (d *nativeDraft) Submit(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return fmt.Errorf("%w: %v", errDraftNotSent, err)
 	}
 	var message *C.char
-	link := C.brodgeSubmitDraft(d.handle, &message)
-	if link != nil {
-		defer C.free(unsafe.Pointer(link))
-	}
+	status := C.brodgeSubmitDraft(d.handle, &message)
+	text := "desktop-send-outcome-unknown"
 	if message != nil {
-		defer C.free(unsafe.Pointer(message))
-		return "", fmt.Errorf("%s", C.GoString(message))
+		text = C.GoString(message)
+		C.free(unsafe.Pointer(message))
 	}
-	if link == nil {
-		return "", fmt.Errorf("desktop-creation-link-unavailable")
+	switch status {
+	case 0:
+		return nil
+	case 1:
+		return fmt.Errorf("%w: %s", errDraftNotSent, text)
+	default:
+		return fmt.Errorf("%s", text)
 	}
-	return C.GoString(link), nil
 }
 func (d *nativeDraft) Close() { C.brodgeCloseDraft(d.handle); d.handle = 0 }

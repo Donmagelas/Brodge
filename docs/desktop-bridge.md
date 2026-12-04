@@ -2,9 +2,9 @@
 
 基于 cc-connect `dfad19415a38b00b2c5c288610784d1a7eef337f` 改造成专用的 `codex-desktop` / 飞书桥接器。cc-connect 是当前试行载体，可根据真实接入结果调整。源码同步到用户指定的 Brodge 仓库。上游固定树的 README 声称 MIT，但未含 LICENSE/COPYING；分发前仍需核实，不自行联系维护者。
 
-用户流程：完成飞书配对后直接私聊，或在已加入机器人的群内真实 @。无绑定入口自动通过 Desktop 界面创建无项目会话并绑定；也可提前在 Web 或飞书 `/bind codex://threads/ID` 绑定已有会话。`/list` 仅列当前入口已关联的会话，`/switch ID` 在这些会话之间换绑定，`/current` 查看当前。没有额外任务编号。普通回复登记过的机器人结果可回原会话；话题根消息不能定位嵌套回复，话题中的新文字使用当前绑定。
+用户流程：完成飞书配对后直接私聊，或在已加入机器人的群内真实 @。无绑定入口自动在 Desktop 新建会话并绑定，新会话落在 Desktop 当前选中的项目里；也可提前在 Web 或飞书 `/bind codex://threads/ID` 绑定已有会话。`/list` 仅列当前入口已关联的会话，`/switch ID` 在这些会话之间换绑定，`/current` 查看当前。没有额外任务编号。普通回复登记过的机器人结果可回原会话；话题根消息不能定位嵌套回复，话题中的新文字使用当前绑定。
 
-已确认需求见 [方案文档](changes/im-conversations-media/solution.md)，逐项实现与真实验收证据见 [实施记录](changes/im-conversations-media/implementation.md)。创建者约束、入口会话列表、文字自动新建、媒体收发与常用原生问答已实现并有真实验收；仅 `/new` 按用户要求暂缓。
+已确认需求见 [方案文档](changes/im-conversations-media/solution.md)，逐项实现与真实验收证据见 [实施记录](changes/im-conversations-media/implementation.md)。创建者约束、入口会话列表、文字自动新建和媒体收发已实现并有真实验收。Desktop 26.1123 删除跟随会话 IPC 后，传输层改为 Codex 共享队列，原生问答随之删除，提问改为文字转发，见 [队列传输方案](changes/desktop-queue-transport/solution.md)；仅 `/new` 按用户要求暂缓。
 
 ## 本次精简范围
 
@@ -13,7 +13,7 @@ Web 移除旧导航、概览统计、项目/平台创建向导、服务商/技�
 
 `core` 仅负责协议边界、durable 入口连接、绑定/扫码 HTTP 路由和静态 Web；不导入具体 agent/platform。未来 IM 可实现同一来源校验、持久入口和固定目的地回复接口，这次没有微信代码。配置只接受一个 Desktop 连接和最多一个飞书连接，拒绝旧全局服务商、调度、TTS 等字段。既有本机配置的旧 card/reaction 选项仍兼容读取；当前回复固定采用表情确认、终止后最终答案及有序媒体投递。
 
-消息 worker 轮询、出站重试和机器人身份恢复属于消息可靠性，继续保留；它们不提供用户定时任务或定时模型调用。IPC 同步继续使用现有 Desktop 进程与已授权会话，不更改用户 Codex 配置。
+消息 worker 轮询、出站重试和机器人身份恢复属于消息可靠性，继续保留；它们不提供用户定时任务或定时模型调用。消息交给 Desktop 自带 codex 程序的共享消息队列，由 Desktop 自己的进程执行，不更改用户 Codex 配置。传输方式见 [队列方案](changes/desktop-queue-transport/solution.md)。
 
 ## 构建和运行
 
@@ -39,10 +39,9 @@ name = "desktop"
 [projects.agent]
 type = "codex-desktop"
 [projects.agent.options]
-protocol = "local-v11-start-v2"
 allowed_threads = ["替换为明确授权的已有Desktop会话ID"]
-native_answers = false
-# socket = "/absolute/path/to/desktop/ipc.sock"
+# 默认使用已安装 Desktop 自带的 codex 程序
+# codex = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 
 [[projects.platforms]]
 type = "feishu"
@@ -71,11 +70,11 @@ Web 管理在 `http://127.0.0.1:18789`，用管理 token 登录。页面仅包�
 
 ## 数据和恢复
 
-SQLite：`.state/desktop/desktop/bridge.sqlite`，WAL + synchronous FULL。应用/租户/message ID 入站去重，冲突来源/内容拒绝。每条消息固定会话与源聊天，同一个会话串行。服务文件锁限制同状态目录单实例，claim 每次使用随机 owner 代次。
+SQLite：`.state/desktop/desktop/bridge.sqlite`，WAL + synchronous FULL。应用/租户/message ID 入站去重，冲突来源/内容拒绝。每条消息固定会话与源聊天，同一个会话的消息按收到顺序进入 Codex 队列。服务文件锁限制同状态目录单实例。
 
-已登记未提交消息可继续；提交 intent 后崩溃/断线则标 uncertain，只通过确切 clientUserMessageId/turn ID 的 Desktop 快照核对，不补发。找不到证据时保留 uncertain、阻塞该会话后续队列；查看 Web 状态和 Desktop 后人工处理，不删除数据库来“恢复”。快速连续发送 /bind 或 /switch 后的正文依入站顺序使用该命令的结果；Web 之后的切换不改投已接受的正文。运行状态使用固定输出记录去重。
+已登记未提交消息可继续。加入 Codex 队列前先写 submitting；codex 没有回应时标 submit_unknown，只按 clientUserMessageId 在 Codex 队列和会话历史里核对，不补发。相隔 10 秒两次都找不到时结束任务并在飞书说明“没有找到执行记录，没有自动重发”。同一会话的消息按收到顺序进入 Codex 队列，由 Codex 依次执行。快速连续发送 /bind 或 /switch 后的正文依入站顺序使用该命令的结果；Web 之后的切换不改投已接受的正文。运行状态使用固定输出记录去重。
 
-原生答案的 ACK 不代表已回答。常用异步弹窗核对原 turn 内确切 questionItemId、题目和 accepted 回答；同步请求核对原请求消失及对应答案证据。回合结束会关闭未完成问题。
+Desktop 里的提问在回合结束后以文字（含编号选项）随结果发到飞书，用户的回复作为下一条消息进入同一会话。阻塞式提问和授权只能在 Desktop 处理；一轮 30 分钟没有进展时飞书提示一次。
 
 出站固定 UUID/内容/目的地，按 Unicode 与实际 JSON 编码预算分段；同一结果前段未送达时后段等待。复杂／超长格式额外附逐字 Markdown 文件，图片／附件经官方 API 上传，快照 SHA、上传 key 与发送 UUID 持久保留。官方 SDK 可能在无效 token 或拨号失败时重试，同一个调用保持原 UUID；桥接器负责总时限。未知发送仅在首次尝试 3500 秒内用原 UUID 核对重试，过期进入 reconcile；权限/成员/不可见目标等错误进入 blocked，不换群、不重定向。Web 页展示执行和出站状态。不要运行使用不同状态目录但接收同一应用范围的第二个桥接服务；飞书长连接随机分配事件，独立存储无法共享去重。SDK 重连不能保证完全离线期间消息补发。
 
@@ -85,15 +84,15 @@ SQLite：`.state/desktop/desktop/bridge.sqlite`，WAL + synchronous FULL。应�
 
 ## 当前边界
 
-- IPC 为未公开稳定承诺的版本限定协议：initialize 0、owner 1、history 1、start 2、stream 11 或 13。配置名仍沿用 `local-v11-start-v2`，无需修改已有配置。Desktop 存在 `providerBlock` 时消息保留排队，不启动新回合；已有回合仍可核对结果。未经验证的版本停止，无降级/CLI/app-server 回退。
+- Desktop 26.1123 删除了原来的跟随会话 IPC。现在 Brodge 启动 Desktop 安装包里的 `codex app-server` 子进程，只允许 `thread/queue/add`、`thread/queue/list` 和 `thread/turns/list` 三个方法，不加载会话、不发起回合，也不读取 Codex 凭据。加入队列后用 `codex://threads/wake/<id>` 唤醒 Desktop，Desktop 在后台加载会话并执行，不切换窗口。`thread/queue/*` 是 app-server 的实验接口，Desktop 更新可能改变它。旧配置里的 `protocol`、`socket` 和 `native_answers` 不再使用，保留也不报错。
 - 基础会话绑定、文字提交、结果、普通追问、持久队列和错误/恢复有本机离线测试；不等于真实 Desktop/飞书闭环。
-- 新适配器在本机现有 Desktop socket 的初始化、指定测试会话的历史读取，以及三轮真实私聊问答已通过。2026-10-09 的真实测试返回“已记住青松47”→“青松47”→“青松48”；三个回合均来自用户指定的同一 Desktop 会话，回复经飞书官方消息读取 API 回查一致，用户逐轮确认收到。正式桥接程序重启后仍沿用同一绑定。此证据仅覆盖该私聊与该测试会话。
+- 旧 IPC 适配器在 2026-10-09 通过了三轮真实私聊问答，队列传输还没有做飞书真实往返。2026-10-09 的真实测试返回“已记住青松47”→“青松47”→“青松48”；三个回合均来自用户指定的同一 Desktop 会话，回复经飞书官方消息读取 API 回查一致，用户逐轮确认收到。正式桥接程序重启后仍沿用同一绑定。此证据仅覆盖该私聊与该测试会话。
 - completed 与错误分别读取，错误/过滤/流中断不报任务成功。正常结束只报告输出，不证明工作成果正确。
-- 常用异步弹窗的选项和自填两条路径已在原 Desktop turn 内真实通过，本机 Brodge 配置已开启 `native_answers=true`。终止时先核对答案证据，禁止继续提交。同步 requestUserInput 和其他 picker 尚无完整真实验收；未知表单提示 Desktop 处理。远程权限审批不在本阶段。
-- 上游 `AgentSession` / CLI 生命周期和重复的 Web 聊天镜像已删除；真实发送只走持久入口，历史仅在内部通过已授权 IPC 快照用于结果归属及恢复。
-- 只验证 macOS；Unix 文件锁与 socket 实现未提供 Windows 适配。
-- `/new` 暂缓；首条文字自动创建及独立群上下文已真实通过。未加载会话会尝试限频深链接打开；真实 Desktop／App Server 重启后往返已通过，但未单独记录强制未加载分支。群图文、PDF、Word、Excel 收发和首次图片新建已通过；首次 PDF 新建与绑定完成，原会话网关 401 后换绑，内容读取与原文件回传补测已通过，详见实施总表。手机专项及复杂格式进一步转换暂缓。取消、模型/权限/工作目录管理、全部会话枚举、多机及共享用户协作不在当前范围。
-- 同会话桥接队列串行，无法证明与用户在 Desktop 同时提交的原子互斥；观察到 busy 就等待，只转发本桥接器的回合。
+- 原生提问的远程回答已随 IPC 删除，提问改为文字转发。Desktop 停止上一轮或执行中退出后，排队消息会暂停，Brodge 只在飞书提示，需要在 Desktop 里继续。
+- 上游 `AgentSession` / CLI 生命周期和重复的 Web 聊天镜像已删除；真实发送只走持久入口，历史只通过 `thread/turns/list` 读取，用于结果归属及恢复。
+- 只验证 macOS；Unix 文件锁、唤醒链接和自动新建都没有 Windows 适配。
+- `/new` 暂缓；首条文字自动创建及独立群上下文已真实通过。未加载会话用唤醒链接执行，2026-12-04 用从未被 Desktop 加载过的会话实测通过。自动新建改为 `codex://new?prompt=…` 填写后用 Cmd+Enter 发送，需要辅助功能权限，会把 Desktop 切到前台；首条消息的附件改为在文字中写路径，这种带附件的新建还没有实测。以下是旧 IPC 版本的实测结论：群图文、PDF、Word、Excel 收发和首次图片新建已通过；首次 PDF 新建与绑定完成，原会话网关 401 后换绑，内容读取与原文件回传补测已通过，详见实施总表。手机专项及复杂格式进一步转换暂缓。取消、模型/权限/工作目录管理、全部会话枚举、多机及共享用户协作不在当前范围。
+- 同会话的消息由 Codex 队列排序；用户在 Desktop 里同时发的消息也进同一个队列。只转发本桥接器消息所在回合的结果。
 
 ## 可复现验证
 
@@ -101,24 +100,26 @@ SQLite：`.state/desktop/desktop/bridge.sqlite`，WAL + synchronous FULL。应�
 
 ```sh
 TMPDIR=/private/tmp GOTOOLCHAIN=local GOPROXY=https://goproxy.cn,direct $HOME/.cache/desktop-bridge/go/bin/go test ./agent/codexdesktop ./core ./platform/feishu ./cmd/brodge
-TMPDIR=/private/tmp GOTOOLCHAIN=local GOPROXY=https://goproxy.cn,direct $HOME/.cache/desktop-bridge/go/bin/go test -race ./agent/codexdesktop ./core ./platform/feishu -run 'Desktop|NativeAnswer|RepeatedQuestion|RapidBind|LongReply|RecoveredOrigin'
+TMPDIR=/private/tmp GOTOOLCHAIN=local GOPROXY=https://goproxy.cn,direct $HOME/.cache/desktop-bridge/go/bin/go test -race ./agent/codexdesktop ./core ./platform/feishu
 TMPDIR=/private/tmp GOTOOLCHAIN=local GOPROXY=https://goproxy.cn,direct $HOME/.cache/desktop-bridge/go/bin/go test ./agent/codexdesktop -run TestCUJ
 GOTOOLCHAIN=local GOPROXY=https://goproxy.cn,direct $HOME/.cache/desktop-bridge/go/bin/go vet ./agent/codexdesktop ./core ./platform/feishu ./cmd/brodge
 TMPDIR=/private/tmp GOTOOLCHAIN=local GOPROXY=https://goproxy.cn,direct $HOME/.cache/desktop-bridge/go/bin/go test ./...
 ./Brodge desktop-check
 ```
 
-`desktop-check` 默认只 initialize 并关闭连接，不访问会话或模型。只有明确指定 `--thread ID` 才加载该会话；真实联调前使用另行指定的可丢弃会话，不能取当前开发会话。该检查不能证明模型/网关路线或对话闭环。
+`desktop-check` 启动 Desktop 自带的 codex、完成初始化并打印版本，不访问会话或模型。指定 `--thread ID` 时只读取该会话最近一轮，不加载会话。它不能证明 Desktop 会执行排队消息。
 
-本地用例使用真实 Unix socket、实际 SQLite 事务、进程退出后的恢复，以及飞书官方 Go SDK v3.5.3 对本地 HTTP 服务的请求和事件分发；Desktop 和飞书服务边界仍为模拟。精简版保留实际 Desktop socket/SQLite/恢复/飞书 SDK 测试，删除已移除产品的测试；全仓库测试、race、vet、Web 和 binary 构建通过。回归测试验证服务商/技能/定时任务/系统设置/旧会话入口的 GET、POST、PATCH、DELETE 均返回 404，现有绑定和配对入口仍需管理 token。
+真实联调（只用明确授权的可丢弃会话）：`BRODGE_TEST_DESKTOP_THREAD=<会话ID> go test ./agent/codexdesktop -run TestLiveQueueAuthorizedDesktopThread` 经 Brodge 代码把消息加入真实 Desktop 并读回结果。自动新建的 `TestLiveCreateDesktopConversation` 用 `BRODGE_TEST_CREATE=1` 开启，会在 Desktop 当前选中的项目里新建一个会话。它需要辅助功能权限，测试程序要打包成用 Brodge 身份签名的 app 后用 `open` 启动。
+
+本地用例使用模拟的 codex app-server（管道上的 JSON-RPC）、实际 SQLite 事务、进程退出后的恢复，以及飞书官方 Go SDK v3.5.3 对本地 HTTP 服务的请求和事件分发；Desktop 和飞书服务边界仍为模拟。精简版保留 SQLite/恢复/飞书 SDK 测试，删除已移除产品的测试；全仓库测试、race、vet、Web 和 binary 构建通过。回归测试验证服务商/技能/定时任务/系统设置/旧会话入口的 GET、POST、PATCH、DELETE 均返回 404，现有绑定和配对入口仍需管理 token。
 
 本次真实测试的本机运行配置为根目录 `config.desktop.local.toml`，权限 0600，不提交；只放行一个测试私聊和一个明确指定的 Desktop 会话。目前可使用 `build/Brodge.app` 双击运行，包内配置路径指向同一私有配置，Web 仍在 18789 端口，没有安装自启动。创建记录在 `.state/web-preview/desktop/desktop/feishu-setup.json`，消息数据库在 `.state/web-preview/state/bridge.sqlite`。扫码创建与配对已进入产品代码；Web 已支持启用配对后的飞书连接；新的功能和验收结论以 [implementation.md](changes/im-conversations-media/implementation.md) 为准。Desktop 路径的 SDK 日志只保留固定故障信号，不输出整条消息或连接凭据。
 
 ## 真实联调最小条件
 
-明确指定可丢弃 Desktop 会话链接（不能是当前开发会话），授权固定的文字往返/两轮追问/绑定切换步骤；原生回答另列固定步骤，不能扩大到任意工具审批。
+明确指定可丢弃 Desktop 会话链接（不能是当前开发会话），授权固定的文字往返/两轮追问/绑定切换步骤，不能扩大到任意工具审批。
 
-扫码与私聊配对可取得飞书应用、租户 key、操作者 open_id 和私聊 chat_id，App Secret 留在本机。需要机器人能力、应用发布/可用范围、长连接事件 `im.message.receive_v1`，权限 `im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`。本次私聊条件已满足；用户已准备 `test` 群并添加机器人，真实群聊闭环尚待执行，原生问题远程回答、工具审批和 `/new` 不包含在三轮文字测试的通过结论中。
+扫码与私聊配对可取得飞书应用、租户 key、操作者 open_id 和私聊 chat_id，App Secret 留在本机。需要机器人能力、应用发布/可用范围、长连接事件 `im.message.receive_v1`，权限 `im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`im:message:send_as_bot`。本次私聊条件已满足；用户已准备 `test` 群并添加机器人，真实群聊闭环尚待执行，工具审批和 `/new` 不包含在三轮文字测试的通过结论中。
 
 2026-10-09 精简后换版验证：原 `config.desktop.local.toml`、管理 token 和 canonical 飞书配对记录逐字节未变；数据库保留 1 个 revision=1 绑定、3 个 finished 回合、9 条 sent 回复，无待发送项。新二进制 18 MB（旧全量 Web 预览程序约 73 MB）；Web JS 370 KB。实际打开原 Web 地址后显示长连接已连接及原三轮消息状态；已移除页面和全局/项目 API 在运行服务上返回 404。
 

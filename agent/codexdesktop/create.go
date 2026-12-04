@@ -2,10 +2,9 @@ package codexdesktop
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -17,12 +16,26 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
-// Preparing a draft cannot submit it. The durable sending transition happens
-// before Submit; any crash or error after it must be reconciled, never retried.
+// Desktop fills its new-chat composer from codex://new?prompt=…; preparing a
+// draft never sends it. The durable sending transition happens before Submit;
+// any crash or error after it is reconciled from history, never retried.
 type desktopDraft interface {
-	Submit(context.Context) (string, error)
+	Submit(context.Context) error
 	Close()
 }
+
+// errDraftNotSent means Desktop still shows the unsent draft, so creating
+// again cannot repeat the message.
+var errDraftNotSent = errors.New("desktop-draft-not-sent")
+
+// errCreationMismatch means a conversation's first message is another text.
+// errCreationLost records giving up ten minutes after sending without
+// identifying the conversation; the message may have run.
+var (
+	errCreationMismatch = errors.New("creation-input-mismatch")
+	errCreationNotFound = errors.New("creation-first-turn-not-found")
+	errCreationLost     = errors.New("creation-not-found-after-send")
+)
 
 // Called only by the explicit local management action, never by polling or
 // recovery. Do not inspect while creation owns the Desktop draft.
@@ -35,7 +48,7 @@ func (a *Agent) InspectConversationComposer(ctx context.Context) (any, error) {
 }
 
 // The installed Desktop's index supplies candidates, never proof of submission.
-// Open read-only and read only IDs; exact first-turn evidence still comes from IPC.
+// Open read-only and read only IDs; first-turn evidence comes from Codex history.
 func desktopThreadIndex(ctx context.Context) ([]string, error) {
 	root, err := desktopStateRoot()
 	if err != nil {
@@ -79,12 +92,17 @@ func readDesktopThreadIndex(ctx context.Context, path string) ([]string, error) 
 	return ids, rows.Err()
 }
 
-func (a *Agent) discoverCreation(ctx context.Context, j job, before []string) (string, error) {
+// discoverCreation finds the conversation whose first message is the one
+// Brodge sent. Only conversations that appeared after sending are candidates.
+// Other new conversations, such as subagents, may never get a readable first
+// message; they cannot hide the one that matches, but while they remain
+// unconfirmed Brodge does not conclude that nothing was created.
+func (a *Agent) discoverCreation(ctx context.Context, j job, before []string) (string, codexTurn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	ids, err := a.creationIndex(ctx)
 	if err != nil {
-		return "", err
+		return "", codexTurn{}, err
 	}
 	seen := map[string]bool{}
 	for _, id := range before {
@@ -97,44 +115,35 @@ func (a *Agent) discoverCreation(ctx context.Context, j job, before []string) (s
 		}
 	}
 	if len(candidates) > 32 {
-		return "", fmt.Errorf("creation-candidates-ambiguous")
+		return "", codexTurn{}, fmt.Errorf("creation-candidates-too-many")
 	}
-	media, err := a.creationMedia(j)
+	text, err := a.creationText(j)
 	if err != nil {
-		return "", err
+		return "", codexTurn{}, err
 	}
 	var matched string
+	var turn codexTurn
+	unconfirmed := errCreationNotFound
 	for _, id := range candidates {
-		// Discovery never navigates another conversation just to inspect it.
-		probe, cancel := context.WithTimeout(ctx, 2*time.Second)
-		at, e := attachIPC(probe, a.socket, id, a.timeout)
-		if e != nil {
-			cancel()
-			return "", fmt.Errorf("creation-history-unavailable")
-		}
-		state, e := at.snapshot(probe)
-		at.c.abort(fmt.Errorf("detached"))
-		cancel()
-		if e != nil {
-			return "", fmt.Errorf("creation-history-unavailable")
-		}
-		if _, e = firstCreationTurn(state, id, creationPrompt(j), media); e == nil {
+		t, e := a.firstCreationTurn(ctx, id, text)
+		switch {
+		case e == nil:
 			if matched != "" {
-				return "", fmt.Errorf("creation-candidates-ambiguous")
+				return "", codexTurn{}, fmt.Errorf("creation-candidates-ambiguous")
 			}
-			matched = id
-		} else if e.Error() == "creation-history-unavailable" {
-			return "", e
+			matched, turn = id, t
+		case !errors.Is(e, errCreationMismatch):
+			unconfirmed = e
 		}
 	}
 	if matched == "" {
-		return "", fmt.Errorf("creation-history-unavailable")
+		return "", codexTurn{}, unconfirmed
 	}
-	return matched, nil
+	return matched, turn, nil
 }
 
-// Creation uses hidden menu accelerators and the composer's submit command.
-// Do not fire their default keys if the user has remapped or reused them.
+// Creation sends with the composer's default Cmd+Enter command. Do not fire
+// it if the user has remapped that command or reused its key.
 func checkCreationKeymap(path string) error {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) || (err == nil && len(strings.TrimSpace(string(data))) == 0) {
@@ -164,40 +173,28 @@ func checkCreationKeymap(path string) error {
 		sort.Strings(parts)
 		return strings.Join(parts, "+")
 	}
+	const command, expected = "composer.submitInBackground", "cmd+enter"
 	for _, e := range entries {
 		key := ""
 		if e.Key != nil {
 			key = normalize(*e.Key)
 		}
-		for command, expected := range map[string]string{"newProjectlessTask": "alt+cmd+o", "copyDeeplink": "alt+cmd+l", "composer.submitInBackground": "cmd+enter"} {
-			if (strings.TrimPrefix(e.Command, "-") == command && (e.Command != command || key != expected)) || (e.Command != command && key == expected) {
-				return fmt.Errorf("自动创建所需的 Desktop 快捷键已被自定义，请先绑定已有会话；Brodge 不会修改快捷键设置")
-			}
+		if (strings.TrimPrefix(e.Command, "-") == command && (e.Command != command || key != expected)) || (e.Command != command && key == expected) {
+			return fmt.Errorf("自动创建所需的 Desktop 快捷键已被自定义，请先绑定已有会话；Brodge 不会修改快捷键设置")
 		}
 	}
 	return nil
 }
 
-func (a *Agent) creationMedia(j job) ([]core.ConversationMedia, error) {
-	var raw string
-	if err := a.store.db.QueryRow(`SELECT media FROM jobs WHERE id=?`, j.ID).Scan(&raw); err != nil {
-		return nil, err
+// creationText is the first message as it appears in the new conversation.
+// Attachments are referenced by path, because a link cannot carry files.
+func (a *Agent) creationText(j job) (string, error) {
+	j.Prompt = creationPrompt(j)
+	input, err := a.turnInput(j)
+	if err != nil {
+		return "", fmt.Errorf("creation-media-unavailable")
 	}
-	var media []core.ConversationMedia
-	if err := json.Unmarshal([]byte(raw), &media); err != nil {
-		return nil, err
-	}
-	for _, m := range media {
-		data, err := readMedia(m.Path)
-		if err != nil {
-			return nil, fmt.Errorf("creation-media-unavailable")
-		}
-		sum := sha256.Sum256(data)
-		if hex.EncodeToString(sum[:]) != m.SHA256 {
-			return nil, fmt.Errorf("creation-media-changed")
-		}
-	}
-	return media, nil
+	return input[0].Text, nil
 }
 
 func creationPrompt(j job) string {
@@ -219,16 +216,33 @@ func (a *Agent) creationAllowed(j job) bool {
 	return ok && sender.AcceptConversationOrigin(origin)
 }
 
+// creationError records the creation state and its notice in one
+// transaction. A failed creation drops its unsent "still checking" notice.
 func (a *Agent) creationError(j job, state string, cause error) error {
-	if _, err := a.store.db.Exec(`UPDATE jobs SET state=?,error=? WHERE id=?`, state, cause.Error(), j.ID); err != nil {
+	kind, text := noticeCreationReconciling, "Brodge 还没找到新建的会话，会继续核对，不会重复发送。找到后会自动绑定并回传结果。"
+	switch {
+	case cause == errCreationLost:
+		kind, text = noticeCreationLost, "10 分钟内没能确认 Brodge 新建的会话，这条消息可能已经执行。可以在 Brodge 点重试创建，但如果它已经执行，重试会让 Codex 再执行一次，请先在 Desktop 里确认。"
+	case state == "create_failed":
+		kind, text = noticeCreationFailed, "自动新建会话没有发出这条消息。请在 Brodge 查看原因，处理后点重试创建。\n"+cause.Error()
+	}
+	tx, err := a.store.db.Begin()
+	if err != nil {
 		return err
 	}
-	text := "自动新建尚未发送首条消息。请在 Brodge 查看原因，处理后点重试创建。"
-	if state != "create_failed" {
-		text = "Brodge 正在自动核对首次发送结果，暂时无需操作。确认对应会话后会自动绑定并回传结果，不会重复发送。"
-		return a.store.notice(j, "creation_reconciling", text)
+	defer tx.Rollback()
+	if _, err = tx.Exec(`UPDATE jobs SET state=?,error=? WHERE id=?`, state, cause.Error(), j.ID); err != nil {
+		return err
 	}
-	return a.store.notice(j, state, text+"\n"+cause.Error())
+	if state == "create_failed" {
+		if _, err = tx.Exec(`UPDATE outbox SET state='skipped' WHERE job=? AND kind=? AND state NOT IN ('sent','skipped','blocked')`, j.ID, noticeCreationReconciling); err != nil {
+			return err
+		}
+	}
+	if err = a.store.output(tx, j.ID, kind, j.Source, j.Platform, text); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (a *Agent) advanceCreation(ctx context.Context) error {
@@ -252,13 +266,19 @@ func (a *Agent) advanceCreation(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	created := false
+	// One creation at a time: a conversation created for one entry must never
+	// be a candidate for another entry's identical first message, so the next
+	// creation starts only after the previous one is bound or has failed.
+	busy := false
+	for _, j := range jobs {
+		busy = busy || j.State != "create_pending"
+	}
 	for _, j := range jobs {
 		if j.State == "create_pending" {
-			if created {
+			if busy {
 				continue
 			}
-			created = true
+			busy = true
 		}
 		if err := a.advanceOneCreation(ctx, j); err != nil {
 			return err
@@ -274,7 +294,7 @@ func (a *Agent) advanceOneCreation(ctx context.Context, j job) error {
 		return err
 	}
 	if j.State == "create_pending" {
-		media, err := a.creationMedia(j)
+		text, err := a.creationText(j)
 		if err != nil {
 			return a.creationError(j, "create_failed", err)
 		}
@@ -288,7 +308,7 @@ func (a *Agent) advanceOneCreation(ctx context.Context, j job) error {
 		if _, err = a.store.db.Exec(`UPDATE jobs SET state='create_preparing',error='',creation_seen=? WHERE id=? AND state='create_pending'`, marshal(before), j.ID); err != nil {
 			return err
 		}
-		draft, err := a.prepareNew(ctx, creationPrompt(j), media)
+		draft, err := a.prepareNew(ctx, text)
 		if err != nil {
 			return a.creationError(j, "create_failed", err)
 		}
@@ -299,20 +319,24 @@ func (a *Agent) advanceOneCreation(ctx context.Context, j job) error {
 		if !a.creationAllowed(j) {
 			return a.creationError(j, "create_failed", fmt.Errorf("authorization-scope-changed"))
 		}
-		if _, err = a.store.db.Exec(`UPDATE jobs SET state='create_sending' WHERE id=?`, j.ID); err != nil {
+		j.Submitted = time.Now().Unix()
+		if _, err = a.store.db.Exec(`UPDATE jobs SET state='create_sending',submitted=? WHERE id=?`, j.Submitted, j.ID); err != nil {
 			return err
 		}
-		link, err := draft.Submit(ctx)
-		if err != nil {
-			return a.creationError(j, "create_uncertain", err)
+		err = draft.Submit(ctx)
+		if errors.Is(err, errDraftNotSent) {
+			return a.creationError(j, "create_failed", err)
 		}
-		j.Thread, err = parseThread(link)
+		// When the composer gives no clear answer, the history decides as for
+		// any sent draft.
+		outcome := ""
 		if err != nil {
-			return a.creationError(j, "create_uncertain", fmt.Errorf("creation-link-unavailable"))
+			outcome = err.Error()
 		}
-		if _, err = a.store.db.Exec(`UPDATE jobs SET state='create_verifying',thread=? WHERE id=?`, j.Thread, j.ID); err != nil {
+		if _, err = a.store.db.Exec(`UPDATE jobs SET state='create_verifying',error=? WHERE id=?`, outcome, j.ID); err != nil {
 			return err
 		}
+		j.State = "create_verifying"
 	}
 	var raw string
 	if err := a.store.db.QueryRow(`SELECT creation_seen FROM jobs WHERE id=?`, j.ID).Scan(&raw); err != nil {
@@ -322,174 +346,113 @@ func (a *Agent) advanceOneCreation(ctx context.Context, j job) error {
 	if raw == "" || json.Unmarshal([]byte(raw), &before) != nil || before == nil {
 		return a.creationError(j, "create_uncertain", fmt.Errorf("creation-baseline-unavailable"))
 	}
-	// Background submission can return focus to a previous chat before Copy
-	// Link runs. Never attach that old chat as the newly created conversation.
-	for _, id := range before {
-		if j.Thread == id {
-			j.Thread = ""
-			break
-		}
+	thread, turn, err := a.discoverCreation(ctx, j, before)
+	waited := time.Now().Unix() - j.Submitted
+	switch {
+	case err == nil:
+		return a.bindCreation(j, thread, turn)
+	case j.State == "create_verifying" && waited < 60:
+		// Desktop writes the conversation shortly after sending; keep checking
+		// quietly at first and tell the user only if it takes longer.
+		_, err = a.store.db.Exec(`UPDATE jobs SET error=? WHERE id=?`, err.Error(), j.ID)
+		return err
+	case waited >= 600:
+		// Ten minutes without identifying the conversation. Failing lets the
+		// user retry and lets the next creation start; the user is told that
+		// the message may have run.
+		return a.creationError(j, "create_failed", errCreationLost)
+	default:
+		return a.creationError(j, "create_uncertain", err)
 	}
-	if j.Thread == "" || j.State == "create_uncertain" {
-		j.Thread, err = a.discoverCreation(ctx, j, before)
-		if err != nil {
-			return a.creationError(j, "create_uncertain", err)
-		}
-		if _, err = a.store.db.Exec(`UPDATE jobs SET thread=?,state='create_verifying' WHERE id=?`, j.Thread, j.ID); err != nil {
-			return err
-		}
-	}
-	if err := a.verifyCreation(ctx, j); err != nil {
-		state := "create_uncertain"
-		if err.Error() == "creation-history-unavailable" {
-			state = "create_verifying"
-		}
-		return a.creationError(j, state, err)
-	}
-	return nil
 }
 
-// Only Desktop's first turn, with the original text and every input resource,
-// can supply the real client message ID. A recently visible thread is not proof.
-func (a *Agent) verifyCreation(ctx context.Context, j job) error {
-	at, err := a.attach(ctx, a.socket, j.Thread, a.timeout)
-	if err != nil {
-		return fmt.Errorf("creation-history-unavailable")
-	}
-	defer at.c.abort(fmt.Errorf("detached"))
-	state, err := at.snapshot(ctx)
-	if err != nil {
-		return fmt.Errorf("creation-history-unavailable")
-	}
-	media, err := a.creationMedia(j)
-	if err != nil {
-		return err
-	}
-	turn, err := firstCreationTurn(state, j.Thread, creationPrompt(j), media)
-	if err != nil {
-		return err
-	}
+// bindCreation records the new conversation and its first turn; the normal
+// watcher then reports the result like any other message.
+func (a *Agent) bindCreation(j job, thread string, turn codexTurn) error {
 	if !a.creationAllowed(j) {
 		return fmt.Errorf("authorization-scope-changed")
+	}
+	client := j.ClientMessage
+	for _, item := range turn.Items {
+		if item.Type == "userMessage" && item.ClientID != "" {
+			client = item.ClientID
+		}
+	}
+	// History is searched back to this time. A creation migrated from an older
+	// version only knows the upgrade time; its first turn may be older.
+	submitted := j.Submitted
+	if turn.StartedAt < submitted {
+		submitted = turn.StartedAt
 	}
 	tx, err := a.store.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`INSERT OR IGNORE INTO binding_threads VALUES(?,?)`, j.Origin, j.Thread); err != nil {
+	if _, err = tx.Exec(`INSERT OR IGNORE INTO binding_threads VALUES(?,?)`, j.Origin, thread); err != nil {
 		return err
 	}
 	// A manual binding made while creation ran remains the current selection.
-	if _, err = tx.Exec(`INSERT INTO bindings VALUES(?,?,1) ON CONFLICT(origin) DO NOTHING`, j.Origin, j.Thread); err != nil {
+	if _, err = tx.Exec(`INSERT INTO bindings VALUES(?,?,1) ON CONFLICT(origin) DO NOTHING`, j.Origin, thread); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE jobs SET thread=?,client_message=?,turn=?,state='running',error='',revision=1 WHERE id=? AND state IN ('create_verifying','create_uncertain')`, j.Thread, str(obj(turn["params"])["clientUserMessageId"]), str(turn["turnId"]), j.ID); err != nil {
+	if _, err = tx.Exec(`UPDATE jobs SET thread=?,client_message=?,turn=?,state='running',error='',revision=1,submitted=? WHERE id=? AND state IN ('create_verifying','create_uncertain')`, thread, client, turn.ID, submitted, j.ID); err != nil {
 		return err
 	}
 	var origin core.ConversationOrigin
 	if err = json.Unmarshal([]byte(j.Source), &origin); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE inbox SET state='done',bound_thread=?,bound_revision=1 WHERE app=? AND tenant=? AND message=? AND state='creating'`, j.Thread, origin.AppID, origin.Tenant, origin.MessageID); err != nil {
+	if _, err = tx.Exec(`UPDATE inbox SET state='done',bound_thread=?,bound_revision=1 WHERE app=? AND tenant=? AND message=? AND state='creating'`, thread, origin.AppID, origin.Tenant, origin.MessageID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE outbox SET state='skipped' WHERE job=? AND kind IN ('create_failed','create_uncertain','create_verifying','creation_reconciling') AND state='ready'`, j.ID); err != nil {
+	if _, err = tx.Exec(`UPDATE outbox SET state='skipped' WHERE job=? AND kind IN ('create_uncertain','create_verifying',`+noticeKinds+`) AND state NOT IN ('sent','skipped','blocked')`, j.ID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func firstCreationTurn(state wire, thread, prompt string, media []core.ConversationMedia) (wire, error) {
-	turns, err := turnsOf(state, thread)
+// firstCreationTurn returns the conversation's first turn if its user message
+// is the text Brodge sent. Whitespace may differ: the composer normalizes it.
+func (a *Agent) firstCreationTurn(ctx context.Context, thread, text string) (codexTurn, error) {
+	page, err := a.codex.turnPage(ctx, thread, "", 1, false, true)
 	if err != nil {
-		return nil, err
+		return codexTurn{}, fmt.Errorf("creation-history-unavailable: %w", err)
 	}
-	if kind := str(state["workspaceKind"]); kind != "" && kind != "projectless" {
-		return nil, fmt.Errorf("creation-is-not-projectless")
+	if len(page.Data) == 0 {
+		return codexTurn{}, fmt.Errorf("creation-first-turn-not-written")
 	}
-	if len(turns) == 2 && marshal(turns[0]) == marshal(turns[1]) {
-		turns = turns[:1]
-	}
-	if len(turns) == 0 {
-		return nil, fmt.Errorf("creation-history-unavailable")
-	}
-	if len(turns) != 1 {
-		return nil, fmt.Errorf("creation-first-turn-not-confirmed")
-	}
-	t := turns[0]
-	p := obj(t["params"])
-	if str(t["turnId"]) == "" || str(p["clientUserMessageId"]) == "" {
-		return nil, fmt.Errorf("creation-turn-identity-missing")
-	}
-	var texts []string
-	var imagePaths []string
-	for _, v := range list(p["input"]) {
-		i := obj(v)
-		switch str(i["type"]) {
-		case "text":
-			texts = append(texts, str(i["text"]))
-		case "localImage":
-			imagePaths = append(imagePaths, str(i["path"]))
-		default:
-			return nil, fmt.Errorf("creation-input-schema-unsupported")
+	t := page.Data[0]
+	written := false
+	for _, item := range t.Items {
+		if item.Type != "userMessage" {
+			continue
 		}
-	}
-	text := strings.Join(texts, "\n")
-	// Desktop's contenteditable serializer may add one paragraph newline.
-	// Accept exactly that suffix; never trim arbitrary user text or whitespace.
-	if text == prompt+"\n" || (len(media) > 0 && strings.HasSuffix(text, "\n"+prompt+"\n")) {
-		text = strings.TrimSuffix(text, "\n")
-	}
-	if len(media) == 0 {
-		if text != prompt || len(imagePaths) != 0 {
-			return nil, fmt.Errorf("creation-input-mismatch")
-		}
-	} else {
-		// Native Desktop adds its own attachment preamble to the original text.
-		if text != prompt && !strings.HasSuffix(text, "\n"+prompt) {
-			return nil, fmt.Errorf("creation-input-mismatch")
-		}
-		images := 0
-		used := make([]bool, len(imagePaths))
-		for _, m := range media {
-			if m.Kind == "file" {
-				if !strings.Contains(text, m.Path) {
-					return nil, fmt.Errorf("creation-file-evidence-missing")
-				}
-				continue
-			}
-			images++
-			found := false
-			for index, path := range imagePaths {
-				if used[index] {
-					continue
-				}
-				data, e := readMedia(path)
-				if e != nil {
-					continue
-				}
-				sum := sha256.Sum256(data)
-				if hex.EncodeToString(sum[:]) == m.SHA256 {
-					found = true
-					used[index] = true
-					break
-				}
-			}
-			if !found {
-				return nil, fmt.Errorf("creation-image-evidence-missing")
+		written = true
+		var texts []string
+		for _, c := range item.Content {
+			if c.Type == "text" {
+				texts = append(texts, c.Text)
 			}
 		}
-		if len(imagePaths) != images {
-			return nil, fmt.Errorf("creation-image-count-mismatch")
+		if sameText(strings.Join(texts, "\n"), text) {
+			return t, nil
 		}
 	}
-	return t, nil
+	if !written {
+		// The turn exists but its user message is not readable yet.
+		return codexTurn{}, fmt.Errorf("creation-first-turn-not-written")
+	}
+	return codexTurn{}, errCreationMismatch
+}
+
+func sameText(a, b string) bool {
+	return strings.Join(strings.Fields(a), " ") == strings.Join(strings.Fields(b), " ")
 }
 
 // Only a failure before Submit can be retried. Unknown submissions are
-// reconciled automatically. Accept an explicit candidate for older API clients,
-// but still require exact first-turn evidence; never submit it again.
+// reconciled automatically. An explicit candidate still needs first-turn
+// evidence and is never submitted again.
 func (a *Agent) RetryConversationCreation(ctx context.Context, id, thread string) error {
 	a.creationMu.Lock()
 	defer a.creationMu.Unlock()
@@ -507,15 +470,36 @@ func (a *Agent) RetryConversationCreation(ctx context.Context, id, thread string
 		if j.State != "create_failed" {
 			return fmt.Errorf("只能重试明确尚未发送的创建；发送结果不确定时 Brodge 会自动核对，不会重复发送")
 		}
-		_, err = a.store.db.Exec(`UPDATE jobs SET state='create_pending',error='' WHERE id=? AND state='create_failed'`, id)
-		return err
+		tx, err := a.store.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err = tx.Exec(`UPDATE jobs SET state='create_pending',error='' WHERE id=? AND state='create_failed'`, id); err != nil {
+			return err
+		}
+		// Each attempt reports for itself. Notices of earlier attempts keep
+		// their history under another kind, and unsent ones never arrive.
+		// A notice being sent right now is left to finish under its own kind.
+		if _, err = tx.Exec(`UPDATE outbox SET kind=kind||':attempt:'||rowid,state=CASE state WHEN 'sent' THEN 'sent' ELSE 'skipped' END WHERE job=? AND kind IN ('create_uncertain','create_verifying',?,?,?) AND state!='sending'`, id, noticeCreationReconciling, noticeCreationFailed, noticeCreationLost); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if j.State != "create_uncertain" && j.State != "create_verifying" {
 		return fmt.Errorf("creation-not-awaiting-confirmation")
 	}
-	j.Thread, err = parseThread(thread)
+	thread, err = parseThread(thread)
 	if err != nil {
 		return err
 	}
-	return a.verifyCreation(ctx, j)
+	text, err := a.creationText(j)
+	if err != nil {
+		return err
+	}
+	turn, err := a.firstCreationTurn(ctx, thread, text)
+	if err != nil {
+		return err
+	}
+	return a.bindCreation(j, thread, turn)
 }

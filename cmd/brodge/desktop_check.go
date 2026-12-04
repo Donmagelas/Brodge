@@ -12,14 +12,14 @@ import (
 
 func runDesktopCheck(args []string) {
 	flags := flag.NewFlagSet("desktop-check", flag.ExitOnError)
-	socket := flags.String("socket", "", "absolute local Desktop socket")
-	thread := flags.String("thread", "", "explicit existing thread for read-only state check")
+	codex := flags.String("codex", "", "codex program bundled with Desktop (default: the installed Desktop's)")
+	thread := flags.String("thread", "", "explicit existing thread for a read-only history check")
 	_ = flags.Parse(args)
 	if flags.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected arguments")
 		os.Exit(2)
 	}
-	result, err := codexdesktop.Preflight(context.Background(), *socket, *thread)
+	result, err := codexdesktop.Preflight(context.Background(), *codex, *thread)
 	if err != nil {
 		result["error"] = err.Error()
 	}

@@ -191,17 +191,11 @@ const (
 	MsgDesktopUnsupported      MsgKey = "desktop_unsupported"
 	MsgDesktopMediaUnsupported MsgKey = "desktop_media_unsupported"
 	MsgDesktopForeign          MsgKey = "desktop_foreign"
-	MsgDesktopMultiple         MsgKey = "desktop_multiple"
-	MsgDesktopNativeDisabled   MsgKey = "desktop_nativedisabled"
-	MsgDesktopAnswerPending    MsgKey = "desktop_answerpending"
-	MsgDesktopStale            MsgKey = "desktop_stale"
 	MsgDesktopAnswerAccepted   MsgKey = "desktop_answeraccepted"
-	MsgDesktopQuestionEnded    MsgKey = "desktop_questionended"
 	MsgDesktopAccepted         MsgKey = "desktop_accepted"
 	MsgDesktopRunning          MsgKey = "desktop_running"
 	MsgDesktopError            MsgKey = "desktop_error"
 	MsgDesktopEmpty            MsgKey = "desktop_empty"
-	MsgDesktopDesktopInput     MsgKey = "desktop_desktopinput"
 )
 
 var messages = map[MsgKey]map[Language]string{
@@ -255,8 +249,8 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Conversación actual de Codex: %s",
 	},
 	MsgDesktopHelp: {
-		LangChinese:            "/bind 会话链接：加入已有会话并绑定\n/list：本入口的会话\n/switch 会话ID：切换\n/current：当前会话\n其他文字交给当前 Codex 会话。未绑定时由 Brodge 尝试通过 Desktop 界面创建无项目会话。模型和权限仍在 Desktop 管理。",
-		LangEnglish:            "/bind conversation-link: add and bind an existing chat\n/list: chats linked to this entry\n/switch ID: switch\n/current: current chat\nOther text goes to the current Codex chat. If unbound, Brodge attempts to create a standalone chat through Desktop. Manage models and permissions in Desktop.",
+		LangChinese:            "/bind 会话链接：加入已有会话并绑定\n/list：本入口的会话\n/switch 会话ID：切换\n/current：当前会话\n其他文字交给当前 Codex 会话。未绑定时 Brodge 会在 Desktop 当前选中的项目里新建会话，Desktop 会切到前台。模型和权限仍在 Desktop 管理。",
+		LangEnglish:            "/bind conversation-link: add and bind an existing chat\n/list: chats linked to this entry\n/switch ID: switch\n/current: current chat\nOther text goes to the current Codex chat. If unbound, Brodge creates a chat in the project currently selected in Desktop and brings Desktop to the front. Manage models and permissions in Desktop.",
 		LangTraditionalChinese: "/bind 會話連結：綁定\n/list：授權會話\n/switch 會話ID：切換\n/current：目前會話\n其他文字交給綁定的 Codex 會話。模型、權限和新會話在 Desktop 管理。",
 		LangJapanese:           "/bind 会話リンク：関連付け\n/list：許可された会話\n/switch ID：切り替え\n/current：現在の会話\n他のテキストは関連付けた Codex の会話に送ります。モデル、権限、新規会話は Desktop で管理します。",
 		LangSpanish:            "/bind enlace: vincular\n/list: conversaciones autorizadas\n/switch ID: cambiar\n/current: conversación actual\nEl texto se envía a la conversación vinculada. Gestione modelos, permisos y nuevas conversaciones en Desktop.",
@@ -289,47 +283,12 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "この返信は別のチャットに属しています。",
 		LangSpanish:            "Esta respuesta pertenece a otro chat.",
 	},
-	MsgDesktopMultiple: {
-		LangChinese:            "Codex 有多个待回答问题，请在 Desktop 选择并回答，避免答错。",
-		LangEnglish:            "Codex has multiple pending requests. Answer them in Desktop.",
-		LangTraditionalChinese: "Codex 有多個待回答請求，請在 Desktop 回答。",
-		LangJapanese:           "Codex に複数の保留中の質問があります。Desktop で回答してください。",
-		LangSpanish:            "Codex tiene varias solicitudes pendientes. Respóndalas en Desktop.",
-	},
-	MsgDesktopNativeDisabled: {
-		LangChinese:            "原生问题远程回答尚未完成真实验证，请先在 Desktop 回答。",
-		LangEnglish:            "Remote native answers await live validation. Answer in Desktop for now.",
-		LangTraditionalChinese: "原生問題遠端回答尚未完成實機驗證，請先在 Desktop 回答。",
-		LangJapanese:           "ネイティブ質問の遠隔回答は実機検証待ちです。Desktop で回答してください。",
-		LangSpanish:            "Las respuestas nativas remotas requieren validación real. Responda en Desktop por ahora.",
-	},
-	MsgDesktopAnswerPending: {
-		LangChinese:            "答案已登记，正在核对 Codex 是否收到；不会重复提交。",
-		LangEnglish:            "Answer recorded; checking receipt in Codex without resubmitting.",
-		LangTraditionalChinese: "答案已登記，正在核對 Codex 是否收到；不會重複提交。",
-		LangJapanese:           "回答を記録しました。再送せず Codex の受信を確認します。",
-		LangSpanish:            "Respuesta registrada; comprobando la recepción en Codex sin reenviar.",
-	},
-	MsgDesktopStale: {
-		LangChinese:            "问题已失效，请查看 Desktop。",
-		LangEnglish:            "This question is no longer active. Check Desktop.",
-		LangTraditionalChinese: "問題已失效，請查看 Desktop。",
-		LangJapanese:           "質問は失効しました。Desktop を確認してください。",
-		LangSpanish:            "La pregunta ya no está activa. Revise Desktop.",
-	},
 	MsgDesktopAnswerAccepted: {
 		LangChinese:            "已收到答案，继续交给 Codex。",
 		LangEnglish:            "Answer received for Codex.",
 		LangTraditionalChinese: "已收到答案，交給 Codex。",
 		LangJapanese:           "Codex への回答を受信しました。",
 		LangSpanish:            "Respuesta recibida para Codex.",
-	},
-	MsgDesktopQuestionEnded: {
-		LangChinese:            "这条原生问题已结束，请直接向当前绑定会话发送新消息。",
-		LangEnglish:            "This native question has ended. Send a new message to the current bound conversation.",
-		LangTraditionalChinese: "這則原生問題已結束，請向目前綁定會話發送新訊息。",
-		LangJapanese:           "このネイティブ質問は終了しました。現在の会話に新しいメッセージを送ってください。",
-		LangSpanish:            "Esta pregunta nativa ha finalizado. Envíe un mensaje nuevo a la conversación vinculada.",
 	},
 	MsgDesktopAccepted: {
 		LangChinese:            "已收到，等待 Codex 处理。",
@@ -358,13 +317,6 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "Codex 回合已結束，沒有文字輸出。",
 		LangJapanese:           "Codex のターンがテキスト出力なしで終了しました。",
 		LangSpanish:            "El turno de Codex finalizó sin texto.",
-	},
-	MsgDesktopDesktopInput: {
-		LangChinese:            "Codex 正在等待桌面端操作，请在 Desktop 中处理后继续。",
-		LangEnglish:            "Codex is waiting for an action in Desktop. Handle it there to continue.",
-		LangTraditionalChinese: "Codex 正在等待桌面操作，請在 Desktop 處理後繼續。",
-		LangJapanese:           "Codex は Desktop での操作を待っています。Desktop で処理してください。",
-		LangSpanish:            "Codex espera una acción en Desktop. Complétela allí para continuar.",
 	},
 }
 

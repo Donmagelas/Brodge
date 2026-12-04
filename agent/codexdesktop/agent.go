@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
-	"github.com/google/uuid"
 )
 
 type Agent struct {
@@ -26,20 +25,17 @@ type Agent struct {
 	dataDir       string
 	i18n          *core.I18n
 	allowed       []string
-	socket        string
-	nativeAnswers bool
-	timeout, poll time.Duration
+	codex         *codexServer
+	poll          time.Duration
 	ctx           context.Context
 	cancel        context.CancelFunc
 	wg            sync.WaitGroup
 	platforms     map[string]core.Platform
-	owner         string
 	lock          *os.File
 	started       bool
-	attach        func(context.Context, string, string, time.Duration) (*attachment, error)
-	openThread    func(context.Context, string) error
-	nextOpen      map[string]time.Time
-	prepareNew    func(context.Context, string, []core.ConversationMedia) (desktopDraft, error)
+	wakeThread    func(context.Context, string) error
+	watch         watchState
+	prepareNew    func(context.Context, string) (desktopDraft, error)
 	creationMu    sync.Mutex
 	creationIndex func(context.Context) ([]string, error)
 	metadataRoot  string
@@ -53,10 +49,10 @@ var _ core.BoundConversationAgent = (*Agent)(nil)
 func init() {
 	core.RegisterAgent("codex-desktop", func(opts map[string]any) (core.Agent, error) { return New(opts) })
 }
+
+// New accepts the old protocol, socket and native_answers options so existing
+// configurations still start; the queue transport does not use them.
 func New(opts map[string]any) (*Agent, error) {
-	if protocol := str(opts["protocol"]); protocol != "local-v11-start-v2" {
-		return nil, fmt.Errorf("codex-desktop: protocol must be local-v11-start-v2")
-	}
 	var allowed []string
 	switch v := opts["allowed_threads"].(type) {
 	case []string:
@@ -118,8 +114,7 @@ func New(opts map[string]any) (*Agent, error) {
 		lock.Close()
 		return nil, err
 	}
-	a := &Agent{store: s, dataDir: data, i18n: core.NewI18n(core.NormalizeLanguageString(str(opts["language"]))), allowed: allowed, socket: str(opts["socket"]), nativeAnswers: opts["native_answers"] == true, timeout: 5 * time.Second, poll: time.Second, platforms: map[string]core.Platform{}, owner: uuid.NewString(), lock: lock, openThread: openDesktopThread, nextOpen: map[string]time.Time{}}
-	a.attach = a.attachWithActivation
+	a := &Agent{store: s, dataDir: data, i18n: core.NewI18n(core.NormalizeLanguageString(str(opts["language"]))), allowed: allowed, codex: newCodexServer(str(opts["codex"])), poll: 2 * time.Second, platforms: map[string]core.Platform{}, lock: lock, wakeThread: wakeDesktopThread, watch: newWatchState()}
 	a.prepareNew = prepareDesktopDraft
 	a.creationIndex = desktopThreadIndex
 	a.metadataRoot, _ = desktopStateRoot()
@@ -128,48 +123,21 @@ func New(opts map[string]any) (*Agent, error) {
 }
 func (a *Agent) Name() string { return "codex-desktop" }
 
-func openDesktopThread(ctx context.Context, thread string) error {
+func str(v any) string { s, _ := v.(string); return s }
+
+// wakeDesktopThread asks the installed Desktop to run a conversation's queued
+// messages. Desktop loads the conversation in the background without showing
+// or activating it, and starts if it is not running. The link carries no
+// message, so it can never submit or repeat a turn.
+func wakeDesktopThread(ctx context.Context, thread string) error {
 	thread, err := parseThread(thread)
 	if err != nil {
 		return err
 	}
 	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("desktop-thread-opening-requires-macos")
+		return fmt.Errorf("desktop-wake-requires-macos")
 	}
-	// Ask the installed Desktop to load its own conversation. No prompt is
-	// attached, so opening a link can never submit or repeat a model turn.
-	return exec.CommandContext(ctx, "/usr/bin/open", "-g", "-b", "com.openai.codex", "codex://threads/"+thread+"?hostId=local").Run()
-}
-
-func (a *Agent) attachWithActivation(ctx context.Context, socket, thread string, timeout time.Duration) (*attachment, error) {
-	at, err := attachIPC(ctx, socket, thread, timeout)
-	if err == nil || !errors.Is(err, errOwnerUnavailable) || ctx.Err() != nil || a.openThread == nil {
-		return at, err
-	}
-	// Throttle window navigation independently of durable message deduplication.
-	a.mu.Lock()
-	if time.Now().Before(a.nextOpen[thread]) {
-		a.mu.Unlock()
-		return nil, err
-	}
-	a.nextOpen[thread] = time.Now().Add(time.Minute)
-	a.mu.Unlock()
-	recovery, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	if err = a.openThread(recovery, thread); err != nil {
-		return nil, fmt.Errorf("open-desktop-thread: %w", err)
-	}
-	for {
-		at, err = attachIPC(recovery, socket, thread, timeout)
-		if err == nil || !errors.Is(err, errOwnerUnavailable) {
-			return at, err
-		}
-		select {
-		case <-recovery.Done():
-			return nil, err
-		case <-time.After(250 * time.Millisecond):
-		}
-	}
+	return exec.CommandContext(ctx, "/usr/bin/open", "-g", "-b", "com.openai.codex", "codex://threads/wake/"+thread).Run()
 }
 
 func (a *Agent) permitted(thread string) bool {
@@ -195,6 +163,7 @@ func (a *Agent) Stop() error {
 	}
 	a.mu.Unlock()
 	a.wg.Wait()
+	a.codex.Close()
 	err := a.store.db.Close()
 	unlockErr := syscall.Flock(int(a.lock.Fd()), syscall.LOCK_UN)
 	closeErr := a.lock.Close()
@@ -276,11 +245,9 @@ func (a *Agent) BindConversation(ctx context.Context, key, thread string) error 
 	if known == 0 {
 		return fmt.Errorf("入口尚未认证，请先完成飞书私聊配对，或在群内 @ 机器人发送 /bind 会话链接")
 	}
-	at, err := a.attach(ctx, a.socket, thread, a.timeout)
-	if err != nil {
-		return err
+	if err = a.codex.checkThread(ctx, thread); err != nil {
+		return fmt.Errorf("无法读取这个 Desktop 会话：%w", err)
 	}
-	at.c.abort(fmt.Errorf("detached"))
 	return a.store.bind(key, thread)
 }
 
@@ -332,11 +299,9 @@ func (a *Agent) BindPairedConversation(ctx context.Context, p core.Platform, ori
 		return e
 	}
 	if thread != "" {
-		at, err := a.attach(ctx, a.socket, thread, a.timeout)
-		if err != nil {
-			return err
+		if err = a.codex.checkThread(ctx, thread); err != nil {
+			return fmt.Errorf("无法读取这个 Desktop 会话：%w", err)
 		}
-		at.c.abort(fmt.Errorf("detached"))
 	}
 	tx, err := a.store.db.Begin()
 	if err != nil {
@@ -378,7 +343,7 @@ func (a *Agent) BindPairedConversation(ctx context.Context, p core.Platform, ori
 	return tx.Commit()
 }
 func (a *Agent) ConversationState() any {
-	out := map[string]any{"allowed_threads": a.allowed, "native_answers_enabled": a.nativeAnswers, "capabilities": map[string]bool{"existing_binding": true, "new": false, "attachments": true, "native_answers": a.nativeAnswers}, "bindings": []any{}, "conversations": []any{}, "messages": []any{}, "outbox": []any{}}
+	out := map[string]any{"allowed_threads": a.allowed, "capabilities": map[string]bool{"existing_binding": true, "new": desktopAccessibilityGranted(), "attachments": true}, "bindings": []any{}, "conversations": []any{}, "messages": []any{}, "outbox": []any{}}
 	out["accessibility_granted"] = desktopAccessibilityGranted()
 	query := func(name, sql string, read func(*sql.Rows) (any, error)) {
 		rows, err := a.store.db.Query(sql)
@@ -432,15 +397,16 @@ WHEN SUM(state IN ('blocked','skipped'))>0 THEN 'blocked'
 WHEN SUM(state IN ('uncertain','reconcile'))>0 THEN 'uncertain'
 WHEN SUM(state='sending')>0 THEN 'sending'
 WHEN SUM(state='sent')=COUNT(*) THEN 'sent' ELSE 'pending' END
-FROM outbox WHERE job=recent_jobs.id AND (kind='result' OR kind LIKE 'result:%' OR kind LIKE 'media:%'))
+FROM outbox WHERE job=recent_jobs.id AND (kind='result' OR kind LIKE 'result:%' OR kind LIKE 'media:%')),
+CASE WHEN EXISTS(SELECT 1 FROM outbox WHERE job=recent_jobs.id AND kind LIKE '`+noticeCreationLost+`%') THEN 'true' ELSE 'false' END
 FROM (
 SELECT id,origin,thread,state,error,prompt,media,rowid AS position,
 ROW_NUMBER() OVER (PARTITION BY origin,thread ORDER BY rowid DESC) AS recent FROM jobs
 ) AS recent_jobs WHERE state LIKE 'create_%' OR recent<=30 ORDER BY position DESC`, func(rows *sql.Rows) (any, error) {
-		var id, key, thread, state, e, prompt, media, delivery string
-		err := rows.Scan(&id, &key, &thread, &state, &e, &prompt, &media, &delivery)
+		var id, key, thread, state, e, prompt, media, delivery, possiblySent string
+		err := rows.Scan(&id, &key, &thread, &state, &e, &prompt, &media, &delivery, &possiblySent)
 		return map[string]string{"id": id, "session_key": key, "thread": thread, "state": state, "error": e,
-			"preview": messagePreview(prompt, media), "delivery_state": delivery}, err
+			"preview": messagePreview(prompt, media), "delivery_state": delivery, "possibly_sent": possiblySent}, err
 	})
 	query("outbox", `SELECT id,state FROM outbox WHERE state!='sent' ORDER BY rowid LIMIT 50`, func(rows *sql.Rows) (any, error) {
 		var id, state string
@@ -450,394 +416,10 @@ ROW_NUMBER() OVER (PARTITION BY origin,thread ORDER BY rowid DESC) AS recent FRO
 	a.addConversationLabels(out)
 	return out
 }
-func (a *Agent) step(ctx context.Context) error {
-	if err := a.flushOutbox(ctx); err != nil {
-		return err
-	}
-	if err := a.consumeInbox(ctx); err != nil {
-		return err
-	}
-	if err := a.advanceCreation(ctx); err != nil {
-		return err
-	}
-	if err := a.revalidateJobs(); err != nil {
-		return err
-	}
-	j, err := a.store.claim(a.owner)
-	if err == nil {
-		if err = a.dispatch(ctx, j); err != nil {
-			return err
-		}
-	} else if err != sql.ErrNoRows {
-		return err
-	}
-	rows, err := a.store.db.Query(`SELECT ` + jobCols + ` FROM jobs WHERE state IN ('dispatch','running','waiting','uncertain')`)
-	if err != nil {
-		return err
-	}
-	var jobs []job
-	for rows.Next() {
-		j, e := scanJob(rows)
-		if e != nil {
-			rows.Close()
-			return e
-		}
-		jobs = append(jobs, j)
-	}
-	rows.Close()
-	for _, j := range jobs {
-		if err = a.monitor(ctx, j); err != nil {
-			return err
-		}
-	}
-	return a.flushOutbox(ctx)
-}
-
-func (a *Agent) revalidateJobs() error {
-	rows, err := a.store.db.Query(`SELECT id,thread,source,platform,state FROM jobs WHERE state NOT IN ('finished','blocked')`)
-	if err != nil {
-		return err
-	}
-	type scope struct{ id, thread, source, platform, state string }
-	var scopes []scope
-	for rows.Next() {
-		var s scope
-		if err = rows.Scan(&s.id, &s.thread, &s.source, &s.platform, &s.state); err != nil {
-			rows.Close()
-			return err
-		}
-		scopes = append(scopes, s)
-	}
-	rows.Close()
-	for _, s := range scopes {
-		var origin core.ConversationOrigin
-		if err = json.Unmarshal([]byte(s.source), &origin); err != nil {
-			return err
-		}
-		a.mu.Lock()
-		p := a.platforms[s.platform]
-		a.mu.Unlock()
-		platform, ok := p.(core.DurableConversationPlatform)
-		if !ok || !platform.AcceptConversationOrigin(origin) || (s.thread != "" && !strings.HasPrefix(s.state, "create_") && !a.store.linked(originKey(origin), s.thread)) {
-			_, err = a.store.db.Exec(`UPDATE jobs SET state='blocked',error='authorization-scope-changed' WHERE id=?`, s.id)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-func (a *Agent) dispatch(ctx context.Context, j job) error {
-	at, err := a.attach(ctx, a.socket, j.Thread, a.timeout)
-	if err != nil {
-		_, persistErr := a.store.db.Exec(`UPDATE jobs SET state='queued',owner='',error=? WHERE id=? AND owner=? AND state='claimed'`, err.Error(), j.ID, j.Owner)
-		return persistErr
-	}
-	defer at.c.abort(fmt.Errorf("detached"))
-	state, err := at.snapshot(ctx)
-	if err == nil {
-		var isIdle bool
-		isIdle, err = idle(state, j.Thread)
-		if !isIdle && err == nil {
-			err = fmt.Errorf("desktop-busy")
-		}
-	}
-	if err != nil {
-		_, persistErr := a.store.db.Exec(`UPDATE jobs SET state='queued',owner='',error=? WHERE id=? AND owner=? AND state='claimed'`, err.Error(), j.ID, j.Owner)
-		return persistErr
-	}
-	input, attachments, err := a.turnInput(j)
-	if err != nil {
-		return a.finishResult(j, "附件缓存不可用，本轮未提交给 Codex。请重新发送附件。", "media-input-unavailable")
-	}
-	result, err := a.store.db.Exec(`UPDATE jobs SET state='dispatch',error='' WHERE id=? AND state='claimed' AND owner=?`, j.ID, j.Owner)
-	if err != nil {
-		return err
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n != 1 {
-		return nil
-	}
-	ack, err := at.c.rpc(ctx, "thread-follower-start-turn", wire{"conversationId": j.Thread, "turnStart": wire{"request": wire{"threadId": j.Thread, "input": input, "clientUserMessageId": j.ClientMessage}, "context": wire{"inheritThreadSettings": true, "attachments": attachments}}}, at.owner)
-	if err != nil {
-		_, persistErr := a.store.db.Exec(`UPDATE jobs SET state='uncertain',error=? WHERE id=?`, err.Error(), j.ID)
-		return persistErr
-	}
-	turnID := str(obj(obj(obj(ack["result"])["result"])["turn"])["id"])
-	if turnID == "" {
-		_, err = a.store.db.Exec(`UPDATE jobs SET state='uncertain',error='unknown-start-ack' WHERE id=?`, j.ID)
-		return err
-	}
-	_, err = a.store.db.Exec(`UPDATE jobs SET state='running',turn=? WHERE id=?`, turnID, j.ID)
-	return err
-}
-func (a *Agent) monitor(ctx context.Context, j job) error {
-	at, err := a.attach(ctx, a.socket, j.Thread, a.timeout)
-	if err != nil {
-		_, persistErr := a.store.db.Exec(`UPDATE jobs SET error=? WHERE id=?`, err.Error(), j.ID)
-		return persistErr
-	}
-	defer at.c.abort(fmt.Errorf("detached"))
-	state, err := at.snapshot(ctx)
-	if err != nil {
-		return err
-	}
-	turn, err := ownedTurn(state, j.Thread, j.ClientMessage, j.Turn)
-	if err != nil {
-		_, persistErr := a.store.db.Exec(`UPDATE jobs SET state='uncertain',error=? WHERE id=?`, err.Error(), j.ID)
-		return persistErr
-	}
-	if turn == nil {
-		return nil
-	}
-	if j.Turn == "" {
-		j.Turn = str(turn["turnId"])
-		if _, err = a.store.db.Exec(`UPDATE jobs SET turn=?,state='running' WHERE id=?`, j.Turn, j.ID); err != nil {
-			return err
-		}
-	}
-	r := classify(turn)
-	if r.Terminal {
-		// A fast model may finish between polls. Reconcile the accepted answer
-		// from its final snapshot before closing the remaining questions.
-		if err = a.submitAnswer(ctx, j, at, state, turn); err != nil {
-			return err
-		}
-		text := r.Text
-		if r.Category != "" {
-			text = a.i18n.Tf(core.MsgDesktopError, r.Category, text)
-		}
-		if text == "" {
-			if questions, e := questionRequests(state, turn); e == nil && len(questions) > 0 {
-				text = "Codex 在收到答案前结束了本轮，问题已失效。需要继续时请再发一条消息。"
-				r.Category = "question-ended"
-			} else {
-				text = a.i18n.T(core.MsgDesktopEmpty)
-			}
-		}
-		return a.finishResult(j, text, r.Category)
-	}
-	requests, err := questionRequests(state, turn)
-	if err != nil {
-		return a.store.notice(j, "desktop-input", a.i18n.T(core.MsgDesktopDesktopInput))
-	}
-	if err = a.closeStaleQuestions(j, requests); err != nil {
-		return err
-	}
-	if len(requests) > 0 {
-		if err = a.persistQuestions(j, requests); err != nil {
-			return err
-		}
-	} else if len(list(state["requests"])) > 0 {
-		if err = a.store.notice(j, "desktop-input", a.i18n.T(core.MsgDesktopDesktopInput)); err != nil {
-			return err
-		}
-	} else {
-		if _, err = a.store.db.Exec(`UPDATE jobs SET state='running' WHERE id=? AND state='waiting'`, j.ID); err != nil {
-			return err
-		}
-	}
-	return a.submitAnswer(ctx, j, at, state, turn)
-}
-func (a *Agent) closeStaleQuestions(j job, requests []wire) error {
-	rows, err := a.store.db.Query(`SELECT request FROM questions WHERE job=? AND state='pending'`, j.ID)
-	if err != nil {
-		return err
-	}
-	var stale []string
-	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		present := false
-		for _, v := range requests {
-			if marshal(v["id"]) == id {
-				present = true
-			}
-		}
-		if !present {
-			stale = append(stale, id)
-		}
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, id := range stale {
-		if _, err = a.store.db.Exec(`UPDATE questions SET state='closed' WHERE job=? AND request=? AND state='pending'`, j.ID, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-func (a *Agent) persistQuestions(j job, requests []wire) error {
-	tx, err := a.store.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, r := range requests {
-		_, err = tx.Exec(`INSERT OR IGNORE INTO questions(job,request,body) VALUES(?,?,?)`, j.ID, marshal(r["id"]), marshal(r))
-		if err != nil {
-			return err
-		}
-		var recordedBody string
-		if err = tx.QueryRow(`SELECT body FROM questions WHERE job=? AND request=?`, j.ID, marshal(r["id"])).Scan(&recordedBody); err != nil {
-			return err
-		}
-		if recordedBody != marshal(r) {
-			return fmt.Errorf("question-identity-conflict")
-		}
-		var answers map[string][]string
-		var encoded string
-		if err = tx.QueryRow(`SELECT answers FROM questions WHERE job=? AND request=?`, j.ID, marshal(r["id"])).Scan(&encoded); err != nil {
-			return err
-		}
-		if encoded != "" {
-			if err = json.Unmarshal([]byte(encoded), &answers); err != nil {
-				return err
-			}
-		}
-		var q wire
-		for _, v := range list(obj(r["params"])["questions"]) {
-			candidate := obj(v)
-			if _, done := answers[str(candidate["id"])]; !done {
-				q = candidate
-				break
-			}
-		}
-		if q == nil {
-			continue
-		}
-		text := questionText(q)
-		if !a.nativeAnswers {
-			text += "\n" + a.i18n.T(core.MsgDesktopNativeDisabled)
-		}
-		if err = a.store.output(tx, j.ID, "question:"+marshal(r["id"])+":"+str(q["id"]), j.Source, j.Platform, text); err != nil {
-			return err
-		}
-	}
-	_, err = tx.Exec(`UPDATE jobs SET state='waiting' WHERE id=?`, j.ID)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-func questionText(q wire) string {
-	text := str(q["question"])
-	for i, v := range list(q["options"]) {
-		option := obj(v)
-		text += fmt.Sprintf("\n%d. %s", i+1, str(option["label"]))
-		if description := str(option["description"]); description != "" {
-			text += " — " + description
-		}
-	}
-	return text + "\n回复编号、选项名，或填写自己的答案。"
-}
-func (a *Agent) submitAnswer(ctx context.Context, j job, at *attachment, state, turn wire) error {
-	rows, err := a.store.db.Query(`SELECT request,body,answers,state FROM questions WHERE job=? AND state IN ('ready','dispatch','uncertain')`, j.ID)
-	if err != nil {
-		return err
-	}
-	type answer struct{ id, body, answers, state string }
-	var records []answer
-	for rows.Next() {
-		var r answer
-		if err = rows.Scan(&r.id, &r.body, &r.answers, &r.state); err != nil {
-			rows.Close()
-			return err
-		}
-		records = append(records, r)
-	}
-	rows.Close()
-	for _, r := range records {
-		var requestID any
-		if err = json.Unmarshal([]byte(r.id), &requestID); err != nil {
-			return err
-		}
-		var answers map[string][]string
-		if err = json.Unmarshal([]byte(r.answers), &answers); err != nil {
-			return err
-		}
-		var request wire
-		if err = json.Unmarshal([]byte(r.body), &request); err != nil {
-			return err
-		}
-		isAsync := str(request["method"]) == "request_user_input_async"
-		if (!isAsync && answerEvidence(state, turn, requestID, answers)) || (isAsync && asyncAnswerEvidence(turn, request, answers)) {
-			if _, err = a.store.db.Exec(`UPDATE questions SET state='resolved' WHERE job=? AND request=?`, j.ID, r.id); err != nil {
-				return err
-			}
-			continue
-		}
-		present := false
-		pending, e := questionRequests(state, turn)
-		if e != nil {
-			return e
-		}
-		for _, req := range pending {
-			if req["id"] == requestID && str(req["method"]) == str(request["method"]) && str(obj(req["params"])["turnId"]) == j.Turn {
-				present = true
-			}
-		}
-		if !present {
-			if _, err = a.store.db.Exec(`UPDATE questions SET state='closed' WHERE job=? AND request=?`, j.ID, r.id); err != nil {
-				return err
-			}
-			continue
-		}
-		if r.state != "ready" || !a.nativeAnswers || str(turn["status"]) != "inProgress" {
-			continue
-		}
-		result, e := a.store.db.Exec(`UPDATE questions SET state='dispatch' WHERE job=? AND request=? AND state='ready'`, j.ID, r.id)
-		if e != nil {
-			return e
-		}
-		n, e := result.RowsAffected()
-		if e != nil {
-			return e
-		}
-		if n != 1 {
-			continue
-		}
-		wireAnswers := wire{}
-		for q, v := range answers {
-			wireAnswers[q] = wire{"answers": v}
-		}
-		if isAsync {
-			values := []asyncAnswer{}
-			for _, v := range list(obj(request["params"])["questions"]) {
-				q := obj(v)
-				answer := answers[str(q["id"])]
-				if len(answer) != 1 {
-					return fmt.Errorf("invalid-async-answer")
-				}
-				values = append(values, asyncAnswer{QuestionItemID: str(q["id"]), Question: str(q["question"]), Answer: answer[0]})
-			}
-			text := asyncReplyOpen + "\n" + marshal(values) + "\n" + asyncReplyClose
-			clientID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(j.ID+":"+r.id)).String()
-			_, err = at.c.rpc(ctx, "thread-follower-steer-turn", wire{"conversationId": j.Thread, "clientUserMessageId": clientID, "input": []any{wire{"type": "text", "text": text, "text_elements": []any{}}}, "restoreMessage": wire{"id": clientID, "cwd": state["cwd"], "context": wire{"prompt": text, "turnTrigger": "send_user_message_async_question", "addedFiles": []any{}, "fileAttachments": []any{}, "imageAttachments": []any{}}}, "attachments": []any{}}, at.owner)
-		} else {
-			_, err = at.c.rpc(ctx, "thread-follower-submit-user-input", wire{"conversationId": j.Thread, "requestId": requestID, "response": wire{"answers": wireAnswers}}, at.owner)
-		}
-		if err != nil {
-			if _, err = a.store.db.Exec(`UPDATE questions SET state='uncertain' WHERE job=? AND request=?`, j.ID, r.id); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
 func (a *Agent) flushOutbox(ctx context.Context) error {
 	var id, source, platform, body, state, kind string
 	var first, next int64
-	err := a.store.db.QueryRow(`SELECT id,source,platform,body,state,first_attempt,next_attempt,kind FROM outbox o WHERE state IN ('ready','uncertain') AND next_attempt<=? AND NOT EXISTS(SELECT 1 FROM outbox prior WHERE prior.job=o.job AND prior.rowid<o.rowid AND prior.state NOT IN ('sent','skipped') AND prior.kind!='reaction') ORDER BY rowid LIMIT 1`, time.Now().Unix()).Scan(&id, &source, &platform, &body, &state, &first, &next, &kind)
+	err := a.store.db.QueryRow(`SELECT id,source,platform,body,state,first_attempt,next_attempt,kind FROM outbox o WHERE state IN ('ready','uncertain') AND next_attempt<=? AND NOT EXISTS(SELECT 1 FROM outbox prior WHERE prior.job=o.job AND prior.rowid<o.rowid AND prior.state NOT IN ('sent','skipped') AND prior.kind NOT IN ('reaction',`+noticeKinds+`)) ORDER BY rowid LIMIT 1`, time.Now().Unix()).Scan(&id, &source, &platform, &body, &state, &first, &next, &kind)
 	if err == sql.ErrNoRows {
 		return nil
 	}
@@ -899,9 +481,13 @@ func (a *Agent) flushOutbox(ctx context.Context) error {
 	if first == 0 {
 		first = time.Now().Unix()
 	}
-	_, err = a.store.db.Exec(`UPDATE outbox SET state='sending',first_attempt=? WHERE id=?`, first, id)
+	// A creation retry from Web may drop this notice meanwhile.
+	claimed, err := a.store.db.Exec(`UPDATE outbox SET state='sending',first_attempt=? WHERE id=? AND state IN ('ready','uncertain')`, first, id)
 	if err != nil {
 		return err
+	}
+	if n, _ := claimed.RowsAffected(); n != 1 {
+		return nil
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

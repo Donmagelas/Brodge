@@ -149,7 +149,9 @@ func (a *Agent) finishResult(j job, text, category string) error {
 	if _, err = tx.Exec(`UPDATE jobs SET state='finished',error=? WHERE id=?`, category, j.ID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`UPDATE questions SET state='closed' WHERE job=? AND state NOT IN ('resolved','closed')`, j.ID); err != nil {
+	// Progress notices that have not gone out yet are stale once the result
+	// exists, including ones whose earlier send attempt had an unknown outcome.
+	if _, err = tx.Exec(`UPDATE outbox SET state='skipped' WHERE job=? AND kind IN (`+noticeKinds+`) AND state NOT IN ('sent','skipped','blocked')`, j.ID); err != nil {
 		return err
 	}
 	// Failures remain failures; never send partial artifacts as successful products.
