@@ -9,6 +9,7 @@ import (
 )
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+var upstreamStatus = regexp.MustCompile(`(?i)(?:"(?:httpStatusCode|status_code|status)"\s*:\s*|\b(?:http|status(?: code)?)\s+)(?:429|502|503|504)\b`)
 
 func parseThread(s string) (string, error) {
 	if strings.HasPrefix(s, "codex://") {
@@ -63,6 +64,10 @@ func classify(t codexTurn) turnResult {
 		s := strings.ToLower(string(t.Error))
 		if strings.Contains(s, "content_filter") {
 			r.Category = "content-filter"
+		} else if strings.Contains(s, "invalid_encrypted_content") || strings.Contains(s, "invalid signature in thinking block") || strings.Contains(s, "thinking block must be present") || strings.Contains(s, "expected `thinking` or `redacted_thinking`") {
+			r.Category = "history-incompatible"
+		} else if upstreamStatus.MatchString(s) || strings.Contains(s, "rate_limit_exceeded") || strings.Contains(s, "too many requests") || strings.Contains(s, "overloaded_error") || strings.Contains(s, "service unavailable") {
+			r.Category = "upstream-unavailable"
 		} else if strings.Contains(s, "stream disconnected") || strings.Contains(s, "incomplete response") {
 			r.Category = "stream-error"
 		}

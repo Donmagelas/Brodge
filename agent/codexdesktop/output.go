@@ -23,6 +23,21 @@ func sourceReference(path string) bool {
 var desktopDirective = regexp.MustCompile(`:{1,2}(?:code-comment|created-thread|codex-[\w-]+|artifact|automation-update)(?:\[([^\]\n]*)\])?\{((?:[^"}\n]|"(?:\\.|[^"\\])*")*)\}`)
 var directiveAttribute = regexp.MustCompile(`([\w-]+)="((?:\\.|[^"\\])*)"`)
 
+const localThreadURL = `codex://threads/[A-Za-z0-9_-]+(?:\?hostId=local)?`
+
+var threadLink = regexp.MustCompile(`\[([^\]\n]*)\]\(<?` + localThreadURL + `>?\)|<?` + localThreadURL + `>?`)
+var createdThread = regexp.MustCompile(`:{1,2}created-thread\{[^}\n]*\}`)
+
+// Strip Desktop routing metadata before splitting replies and creating the
+// optional Markdown attachment. Keep task names and ordinary web links.
+func withoutThreadLinks(text string) string {
+	if !strings.Contains(text, "codex://threads/") && !strings.Contains(text, ":created-thread{") {
+		return text
+	}
+	text = createdThread.ReplaceAllString(text, "")
+	return strings.TrimSpace(threadLink.ReplaceAllString(text, "$1"))
+}
+
 func readableFinal(text string) string {
 	return desktopDirective.ReplaceAllStringFunc(text, func(raw string) string {
 		match := desktopDirective.FindStringSubmatch(raw)
@@ -126,8 +141,13 @@ func renderedReplyParts(text string) []string {
 	return parts
 }
 func (a *Agent) finishResult(j job, text, category string) error {
+	delete(a.watch.cardRead, j.ID)
+	text = withoutThreadLinks(text)
+	if text == "" {
+		text = a.i18n.T(core.MsgDesktopEmpty)
+	}
 	original := text
-	text = readableFinal(text)
+	text = withoutThreadLinks(readableFinal(text))
 	fallback := category == "" && (text != original || len(splitReply(text)) > 1 || strings.Contains(text, "```") || strings.Contains(text, "~~~") || strings.Contains(text, "$$") || strings.Contains(text, "\\[") || strings.Contains(text, "|"))
 	tx, err := a.store.db.Begin()
 	if err != nil {
@@ -135,6 +155,9 @@ func (a *Agent) finishResult(j job, text, category string) error {
 	}
 	defer tx.Rollback()
 	commit := func() error {
+		if err := finishCard(tx, j.ID, category); err != nil {
+			return err
+		}
 		if fallback {
 			path, _, e := a.snapshotMedia([]byte(original), "Brodge-完整回复.md")
 			if e != nil {
@@ -156,6 +179,22 @@ func (a *Agent) finishResult(j job, text, category string) error {
 	}
 	// Failures remain failures; never send partial artifacts as successful products.
 	if category != "" {
+		if j.Delegation == "" && (category == "history-incompatible" || category == "upstream-unavailable" || category == "queue-rejected" || category == "thread-unreadable") {
+			var canSwitch bool
+			if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM bindings b JOIN fallbacks f USING(origin) WHERE b.origin=? AND b.thread=? AND f.thread<>b.thread)`, j.Origin, j.Thread).Scan(&canSwitch); err != nil {
+				return err
+			}
+			if canSwitch {
+				switch category {
+				case "history-incompatible":
+					text += "\n这段会话历史可能无法继续。发 /fallback 可切到备用会话。"
+				case "upstream-unavailable":
+					text += "\n上游暂时不可用或限流。可以稍后再试，也可以发 /fallback 切到备用会话；如果共用上游，备用也可能受影响。"
+				default:
+					text += "\n发 /fallback 可切到备用会话继续对话。"
+				}
+			}
+		}
 		if err = a.store.output(tx, j.ID, "result", j.Source, j.Platform, text); err != nil {
 			return err
 		}

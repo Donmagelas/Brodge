@@ -347,10 +347,16 @@ func (a *Agent) advanceOneCreation(ctx context.Context, j job) error {
 		return a.creationError(j, "create_uncertain", fmt.Errorf("creation-baseline-unavailable"))
 	}
 	thread, turn, err := a.discoverCreation(ctx, j, before)
+	if err == nil {
+		err = a.bindCreation(j, thread, turn)
+		if !errors.Is(err, errPrivateFallback) {
+			return err
+		}
+		// A matching conversation reserved by another entry cannot be ours.
+		// Keep reconciling the sent draft under the usual timeout.
+	}
 	waited := time.Now().Unix() - j.Submitted
 	switch {
-	case err == nil:
-		return a.bindCreation(j, thread, turn)
 	case j.State == "create_verifying" && waited < 60:
 		// Desktop writes the conversation shortly after sending; keep checking
 		// quietly at first and tell the user only if it takes longer.
@@ -389,7 +395,7 @@ func (a *Agent) bindCreation(j job, thread string, turn codexTurn) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`INSERT OR IGNORE INTO binding_threads VALUES(?,?)`, j.Origin, thread); err != nil {
+	if err = linkThread(tx, j.Origin, thread); err != nil {
 		return err
 	}
 	// A manual binding made while creation ran remains the current selection.
@@ -407,6 +413,9 @@ func (a *Agent) bindCreation(j job, thread string, turn codexTurn) error {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE outbox SET state='skipped' WHERE job=? AND kind IN ('create_uncertain','create_verifying',`+noticeKinds+`) AND state NOT IN ('sent','skipped','blocked')`, j.ID); err != nil {
+		return err
+	}
+	if err = a.startCard(tx, j.ID, j.Source, j.Platform, j.Prompt); err != nil {
 		return err
 	}
 	return tx.Commit()

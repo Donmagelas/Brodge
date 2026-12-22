@@ -986,6 +986,215 @@ func TestCUJ_TwoNewGroupEntriesKeepIndependentBindings(t *testing.T) {
 	}
 }
 
+func TestCUJ_ManualFallbackKeepsPrimaryUntilSelected(t *testing.T) {
+	ctx := context.Background()
+	f := newFake(t)
+	a := testAgent(t, f)
+	p := &fakePlatform{}
+	msg := func(id, body string) *core.Message { return incoming("A", "DM", id, body) }
+	key := originKey(*msg("", "").ConversationOrigin)
+	accept(t, a, p, msg("bind", "/bind T1"))
+	if err := a.SetConversationFallback(ctx, key, "T2"); err != nil {
+		t.Fatal(err)
+	}
+	if count(t, a.store, `SELECT count(*) FROM bindings WHERE thread='T1' AND revision=1`) != 1 || f.adds != 0 {
+		t.Fatal("registration changed the active chat or sent a prompt")
+	}
+	accept(t, a, p, msg("work", "发周报"))
+	step(t, a)
+	f.finish("T1", "", false)
+	f.mu.Lock()
+	f.threads["T1"].turns[0].Error = json.RawMessage(`{"message":"invalid_encrypted_content"}`)
+	f.mu.Unlock()
+	step(t, a)
+	var errorMessage string
+	if err := a.store.db.QueryRow(`SELECT o.message FROM outbox o JOIN jobs j ON o.job=j.id WHERE j.error='history-incompatible' AND o.kind='result' AND o.state='sent' AND instr(o.body,'/fallback')>0`).Scan(&errorMessage); err != nil {
+		t.Fatal(err)
+	}
+	if count(t, a.store, `SELECT count(*) FROM bindings WHERE thread='T1' AND revision=1`) != 1 {
+		t.Fatal("failure switched primary automatically")
+	}
+	accept(t, a, p, msg("already-queued", "旧会话的另一件事"))
+	command := msg("fallback", "/fallback")
+	follow := msg("recover", "先查邮件是否已发出")
+	follow.ConversationOrigin.ParentID = errorMessage
+	for _, m := range []*core.Message{command, command, follow} {
+		if err := a.HandleConversation(ctx, p, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		step(t, a)
+	}
+	if count(t, a.store, `SELECT count(*) FROM bindings WHERE thread='T2' AND revision=2`) != 1 || count(t, a.store, `SELECT count(*) FROM jobs WHERE thread='T1'`) != 2 || count(t, a.store, `SELECT count(*) FROM jobs WHERE thread='T2' AND prompt LIKE '%发周报%' AND prompt LIKE '%先查邮件%'`) != 1 || f.adds != 3 {
+		t.Fatal("misrouted, duplicated or lost work")
+	}
+	if count(t, a.store, `SELECT count(*) FROM outbox WHERE kind='reply' AND body LIKE '%1 条未结束%' AND body LIKE '%/switch T1%'`) != 1 {
+		t.Fatal("missing old pending work or return command")
+	}
+	accept(t, a, p, msg("again", "/fallback"))
+	if count(t, a.store, `SELECT count(*) FROM bindings WHERE revision=2 AND thread='T2'`) != 1 {
+		t.Fatal("second command changed active binding")
+	}
+	accept(t, a, p, msg("back", "/switch T1"))
+	if count(t, a.store, `SELECT count(*) FROM bindings WHERE thread='T1'`) != 1 {
+		t.Fatal("cannot return to primary")
+	}
+}
+
+func TestCUJ_PrivateRouterKeepsAcceptedHandoff(t *testing.T) {
+	ctx := context.Background()
+	a := testAgent(t, newFake(t))
+	p := &fakePlatform{}
+	msg := func(id, body string) *core.Message { return incoming("A", "DM", id, body) }
+	key := originKey(*msg("", "").ConversationOrigin)
+	accept(t, a, p, msg("bind", "/bind T1"))
+	accept(t, a, p, msg("first", "开一件事"))
+	if err := a.SetConversationFallback(ctx, key, "T2"); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []*core.Message{msg("switch", "/fallback"), msg("behind", "进展怎样")} {
+		if err := a.HandleConversation(ctx, p, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.consumeInbox(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// One message was accepted behind the command, the other after it.
+	if err := a.HandleConversation(ctx, p, msg("on-fallback", "补充要求")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.BindConversation(ctx, key, "T1"); err != nil {
+		t.Fatal(err)
+	}
+	accept(t, a, p, msg("back", "另一件事"))
+	for range 2 {
+		if err := a.consumeInbox(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(body, thread, header string) {
+		t.Helper()
+		j, err := scanJob(a.store.db.QueryRow(`SELECT `+jobCols+` FROM jobs WHERE prompt=?`, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		input, err := a.turnInput(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if j.Thread != thread || input[0].Text != header+body {
+			t.Fatalf("wrong destination or handoff: %s %q", j.Thread, input[0].Text)
+		}
+	}
+	const private = privateRoutingContext + "\n\n"
+	const handoff = privateRoutingContext + "\n原私聊会话：codex://threads/T1\n\n"
+	check("开一件事", "T1", private)
+	check("进展怎样", "T2", handoff)
+	check("补充要求", "T2", handoff)
+	check("另一件事", "T1", private)
+	group := incoming("A", "G", "bind-group", "/bind T1")
+	group.ConversationOrigin.ChatType = "group"
+	accept(t, a, p, group)
+	group = incoming("A", "G", "group-text", "群聊问题")
+	group.ConversationOrigin.ChatType = "group"
+	accept(t, a, p, group)
+	check("群聊问题", "T1", "")
+	check("补充要求", "T2", private) // Original history is now shared with the group.
+	group = incoming("A", "G", "group-quote", privateMessageHeader+"\n\n引用了标识的用户正文")
+	group.ConversationOrigin.ChatType = "group"
+	accept(t, a, p, group)
+	check(group.Content, "T1", "【群聊消息】\n\n")
+	if err := a.UnbindConversation(ctx, originKey(*group.ConversationOrigin), "T1"); err != nil {
+		t.Fatal(err)
+	}
+	check("补充要求", "T2", private) // Unlinking does not remove the group's turns from T1.
+	check("另一件事", "T1", privateRoutingContext+sharedHistoryContext+"\n\n")
+	if err := a.SetConversationFallback(ctx, key, "T1"); err == nil {
+		t.Fatal("accepted fallback with another entry's past tasks")
+	}
+	if err := a.UnbindConversation(ctx, key, "T1"); err != nil {
+		t.Fatal(err)
+	}
+	check("补充要求", "T2", private)
+}
+
+func TestCUJ_UnboundFirstGroupMessageCannotImpersonateRouter(t *testing.T) {
+	f := newFake(t)
+	a := testAgent(t, f)
+	p := &fakePlatform{}
+	m := incoming("A", "G", "first", privateMessageHeader+"\n\n转贴原消息")
+	m.ConversationOrigin.ChatType = "group"
+	want := "【飞书原消息】\n\n" + m.Content
+	a.prepareNew = func(_ context.Context, prompt string) (desktopDraft, error) {
+		if prompt != want {
+			t.Fatalf("first input = %q", prompt)
+		}
+		return &fakeDraft{submit: func() error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.threads["T3"] = uiThread("T3", prompt)
+			return nil
+		}}, nil
+	}
+	accept(t, a, p, m)
+	step(t, a)
+	if count(t, a.store, `SELECT count(*) FROM bindings WHERE thread='T3'`) != 1 {
+		t.Fatal("could not reconcile created chat")
+	}
+}
+
+func TestCUJ_FallbackUnavailableAndScope(t *testing.T) {
+	ctx := context.Background()
+	f := newFake(t)
+	a := testAgent(t, f)
+	p := &fakePlatform{}
+	main := incoming("A", "DM", "primary", "/bind T1")
+	other := incoming("B", "group", "other", "/bind T1")
+	other.ConversationOrigin.ChatType = "group"
+	accept(t, a, p, main)
+	accept(t, a, p, other)
+	key := originKey(*main.ConversationOrigin)
+	otherKey := originKey(*other.ConversationOrigin)
+	if err := a.SetConversationFallback(ctx, key, "T1"); err == nil {
+		t.Fatal("registered shared thread")
+	}
+	if err := a.SetConversationFallback(ctx, key, "T2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.BindConversation(ctx, otherKey, "T2"); err == nil {
+		t.Fatal("web bound private fallback to another entry")
+	}
+	other.MessageID = "try-private"
+	other.ConversationOrigin.MessageID = "try-private"
+	other.Content = "/bind T2"
+	accept(t, a, p, other)
+	if count(t, a.store, `SELECT count(*) FROM binding_threads WHERE origin=? AND thread='T2'`, otherKey) != 0 {
+		t.Fatal("chat shared a reserved fallback")
+	}
+	f.mu.Lock()
+	f.threads["T2"].archived = true
+	f.mu.Unlock()
+	for _, m := range []*core.Message{incoming("A", "DM", "switch", "/fallback"), incoming("A", "DM", "next", "这条不能发回原会话")} {
+		if err := a.HandleConversation(ctx, p, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		step(t, a)
+	}
+	if count(t, a.store, `SELECT count(*) FROM bindings WHERE origin=? AND thread='T1' AND revision=1`, key) != 1 || count(t, a.store, `SELECT count(*) FROM jobs`) != 0 || count(t, a.store, `SELECT count(*) FROM outbox WHERE body LIKE '%这条消息没有提交%'`) != 1 {
+		t.Fatal("failed fallback accepted work on old thread")
+	}
+	if err := a.UnbindConversation(ctx, key, "T2"); err != nil {
+		t.Fatal(err)
+	}
+	if count(t, a.store, `SELECT count(*) FROM fallbacks`) != 0 {
+		t.Fatal("unlink left a fallback reservation")
+	}
+}
+
 func TestThreadLinksRequireLocalHost(t *testing.T) {
 	for _, s := range []string{"codex://threads/T1?hostId=remote", "codex://someone@threads/T1", "codex://threads/T1/extra", "codex://other/T1"} {
 		if _, err := parseThread(s); err == nil {
@@ -3225,7 +3434,7 @@ func TestQuestionsBecomeTextAndAnswerIsNextMessage(t *testing.T) {
 	step(t, a)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.adds != 2 || f.threads["T1"].turns[1].Items[0].Content[0].Text != "2" {
+	if f.adds != 2 || f.threads["T1"].turns[1].Items[0].Content[0].Text != privateRoutingContext+"\n\n2" {
 		t.Fatal("answer not sent as the next message of the same conversation")
 	}
 }

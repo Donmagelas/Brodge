@@ -11,7 +11,9 @@
 Web 移除旧导航、概览统计、项目/平台创建向导、服务商/技能/定时任务/系统设置、旧聊天和 WebSocket bridge。
 后端只编译 `agent/codexdesktop` 和 `platform/feishu`；删除其他 agent/IM、provider/SkillRegistry、cron/timer/heartbeat、CLI sessions、relay/hooks/runas、语音/TTS、自动更新和 daemon 安装。保留一套 Engine / config / 本机管理，不增加平行框架。
 
-`core` 仅负责协议边界、durable 入口连接、绑定/扫码 HTTP 路由和静态 Web；不导入具体 agent/platform。未来 IM 可实现同一来源校验、持久入口和固定目的地回复接口，这次没有微信代码。配置只接受一个 Desktop 连接和最多一个飞书连接，拒绝旧全局服务商、调度、TTS 等字段。既有本机配置的旧 card/reaction 选项仍兼容读取；当前回复固定采用表情确认、终止后最终答案及有序媒体投递。
+`core` 仅负责协议边界、durable 入口连接、绑定/扫码 HTTP 路由和静态 Web；不导入具体 agent/platform。未来 IM 可实现同一来源校验、持久入口和固定目的地回复接口，这次没有微信代码。配置只接受一个 Desktop 连接和最多一个飞书连接，拒绝旧全局服务商、调度、TTS 等字段。既有本机配置的旧 card/reaction 选项仍兼容读取；普通任务通过表情确认和动态卡片回复。卡片只展示当前回合的公开进度和工具类别，结束后更新为最终答案或错误。首段之后的文字和附件按原顺序投递。
+
+私聊中，主会话新建一个本地执行会话或向已有会话补充要求后，原卡片显示对应执行回合的进度、耗时、工具次数、模型和最终结果。引用卡片继续提问仍由主会话接收。单轮派给多个会话时只展示主会话回复。 Brodge 通过派单工具回执、来源会话和任务原文匹配执行回合，匹配后固定回合 ID。派单后两分钟内未匹配到回合，或有多个候选时，卡片提示跟踪中断，可在私聊用任务名追问。
 
 消息 worker 轮询、出站重试和机器人身份恢复属于消息可靠性，继续保留；它们不提供用户定时任务或定时模型调用。消息交给 Desktop 自带 codex 程序的共享消息队列，由 Desktop 自己的进程执行，不更改用户 Codex 配置。传输方式见 [队列方案](changes/desktop-queue-transport/solution.md)。
 

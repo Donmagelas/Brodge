@@ -39,6 +39,12 @@ func (a *boundTestAgent) UnbindConversation(_ context.Context, key, thread strin
 	a.unbound++
 	return nil
 }
+func (a *boundTestAgent) SetConversationFallback(_ context.Context, key, thread string) error {
+	if key != "chat" || thread != "T2" {
+		return errors.New("invalid fallback")
+	}
+	return nil
+}
 func (a *boundTestAgent) RetryConversationCreation(_ context.Context, id, thread string) error {
 	if id != "job" {
 		return errors.New("unknown-job")
@@ -115,6 +121,9 @@ func TestRetainedConversationAndPairingRoutesRequireToken(t *testing.T) {
 		{"GET", "/api/v1/status", "", true, 200},
 		{"GET", "/api/v1/projects/desktop/conversation", "", true, 200},
 		{"POST", "/api/v1/projects/desktop/conversation", `{"session_key":"chat","thread":"T1"}`, true, 200},
+		{"POST", "/api/v1/projects/desktop/conversation", `{"action":"set_fallback","session_key":"chat","thread":"T2"}`, false, 401},
+		{"POST", "/api/v1/projects/desktop/conversation", `{"action":"set_fallback","session_key":"chat","thread":"T2"}`, true, 200},
+		{"POST", "/api/v1/projects/desktop/conversation", `{"action":"set_fallback","session_key":"chat"}`, true, 400},
 		{"POST", "/api/v1/projects/desktop/conversation", `{"action":"recover_creation","id":"job"}`, false, 401},
 		{"POST", "/api/v1/projects/desktop/conversation", `{"action":"recover_creation","id":"job"}`, true, 200},
 		{"POST", "/api/v1/projects/desktop/conversation", `{"action":"recover_creation","id":"wrong"}`, true, 400},

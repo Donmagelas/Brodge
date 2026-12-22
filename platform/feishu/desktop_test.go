@@ -493,3 +493,83 @@ func TestConversationChatNameUsesVerifiedOriginAndCachesOfficialMetadata(t *test
 		t.Fatal("failure caused repeated lookups")
 	}
 }
+
+func TestDelegatedCardHidesDesktopReceipt(t *testing.T) {
+	card := core.ConversationCard{Title: "青柚", Dispatch: "[查看执行会话](codex://threads/local-id)"}
+	for _, status := range []string{"已派发", "执行中", "已完成", "跟踪中断"} {
+		switch status {
+		case "执行中":
+			card.StartedAt = 123
+		case "已完成":
+			card.Done, card.Answer = true, "核对完成"
+		case "跟踪中断":
+			card.TrackingLost = true
+		}
+		body := renderCard(card)
+		if !strings.Contains(body, status) || !strings.Contains(body, "青柚") || strings.Contains(body, "codex://") || strings.Contains(body, "查看执行会话") {
+			t.Fatal(body)
+		}
+	}
+}
+
+func TestDesktopSDKUpdatesOriginalCard(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "tenant_access_token") {
+			fmt.Fprint(w, `{"code":0,"tenant_access_token":"fake-token","expire":7200}`)
+			return
+		}
+		var envelope struct{ Content, UUID string }
+		if err := json.NewDecoder(r.Body).Decode(&envelope); err != nil {
+			t.Error(err)
+		}
+		var card struct {
+			Schema string
+			Config struct {
+				Shared bool `json:"update_multi"`
+			}
+			Header struct{ Template string }
+			Body   struct {
+				Elements []struct {
+					Tag      string
+					Expanded bool
+					Content  string
+				}
+			}
+		}
+		if err := json.Unmarshal([]byte(envelope.Content), &card); err != nil || card.Schema != "2.0" || !card.Config.Shared || len(card.Body.Elements) < 2 || card.Body.Elements[0].Tag != "collapsible_panel" {
+			t.Error(envelope.Content)
+			return
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /open-apis/im/v1/messages/original/reply":
+			if card.Header.Template != "blue" || !card.Body.Elements[0].Expanded || envelope.UUID != "stable" {
+				t.Error(envelope.Content)
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"message_id":"receipt"}}`)
+		case "PATCH /open-apis/im/v1/messages/receipt":
+			if card.Header.Template != "green" || card.Body.Elements[0].Expanded || card.Body.Elements[1].Content != "**回答**" {
+				t.Error(envelope.Content)
+			}
+			fmt.Fprint(w, `{"code":0}`)
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	p := &Platform{desktopBound: true, desktopTenant: "tenant", appID: "card-app", allowFrom: "actor", client: lark.NewClient("card-app", "secret", lark.WithOpenBaseUrl(server.URL), lark.WithHttpClient(server.Client()))}
+	o := core.ConversationOrigin{AppID: p.appID, Tenant: "tenant", Actor: "actor", ChatID: "chat", ChatType: "p2p", MessageID: "original"}
+	card := core.ConversationCard{Title: "提问", StartedAt: 123, StepCount: 1, Steps: []string{"检查"}}
+	id, err := p.ReplyCard(context.Background(), o, "stable", card)
+	if err != nil || id != "receipt" {
+		t.Fatal(id, err)
+	}
+	card.Done, card.Answer = true, "**回答**"
+	if err = p.UpdateCard(context.Background(), o, id, card); err != nil {
+		t.Fatal(err)
+	}
+	o.Actor = "foreign"
+	if err = p.UpdateCard(context.Background(), o, id, card); err == nil {
+		t.Fatal("updated foreign card")
+	}
+}

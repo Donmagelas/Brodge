@@ -67,6 +67,22 @@ type ConversationReactor interface {
 	ReactConversation(context.Context, ConversationOrigin, string) (string, error)
 }
 
+// ConversationCard is one request's public progress and first answer segment.
+type ConversationCard struct {
+	Title, Answer, Model   string
+	Dispatch               string `json:",omitempty"` // Internal status marker. Older cards store the Desktop receipt here.
+	Steps                  []string
+	StepCount, Tools       int
+	StartedAt, CompletedAt int64
+	Done, Failed           bool
+	TrackingLost           bool `json:",omitempty"`
+}
+
+type ConversationCardPlatform interface {
+	ReplyCard(ctx context.Context, origin ConversationOrigin, uuid string, card ConversationCard) (string, error)
+	UpdateCard(ctx context.Context, origin ConversationOrigin, message string, card ConversationCard) error
+}
+
 // Official resource I/O stays in the IM adapter; persistent state stays in the agent.
 type ConversationMediaPlatform interface {
 	ResolveConversationMedia(context.Context, ConversationOrigin) ([]ConversationMedia, error)

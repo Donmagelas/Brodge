@@ -216,6 +216,10 @@ func (a *Agent) rejectMedia(app, tenant, message, source, platform string, cause
 	return tx.Commit()
 }
 
+const privateMessageHeader = "【Brodge 飞书私聊】"
+const privateRoutingContext = privateMessageHeader + "\n按当前项目 AGENTS.md 里的“飞书私聊里怎么分工”处理。上下文里没有这段时，先读取工作目录的 AGENTS.md；项目未设置私聊分工时照常处理。"
+const sharedHistoryContext = "\n本会话有其他飞书聊天的历史。追问已有任务时，请用户在本条私聊中提供自己的派单链接，再按链接处理。"
+
 // turnInput is the queued message: the text with one line per attachment,
 // followed by each image as a native image input.
 func (a *Agent) turnInput(j job) ([]codexInput, error) {
@@ -244,6 +248,43 @@ func (a *Agent) turnInput(j job) ([]codexInput, error) {
 	}
 	if prompt == "" {
 		prompt = "请查看收到的图片或附件。"
+	}
+	// A private message for its bound conversation can dispatch work. A reply
+	// routed to a historical conversation and a Desktop-created first turn keep
+	// their original input. Creation recovery compares that first turn verbatim.
+	if j.Thread != "" {
+		var origin core.ConversationOrigin
+		if err := json.Unmarshal([]byte(j.Source), &origin); err != nil {
+			return nil, err
+		}
+		if origin.ChatType == "p2p" {
+			var previous string
+			var sharedHistory bool
+			err := a.store.db.QueryRow(`SELECT COALESCE(t.thread,''),EXISTS(SELECT 1 FROM jobs other WHERE other.thread=i.bound_thread AND other.origin<>i.key) FROM inbox i
+LEFT JOIN fallbacks f ON f.origin=i.key AND f.thread=i.bound_thread
+LEFT JOIN binding_threads t ON t.origin=f.origin AND t.thread=i.handoff_from
+ AND NOT EXISTS (SELECT 1 FROM binding_threads other WHERE other.origin<>i.key AND other.thread=i.handoff_from)
+ AND NOT EXISTS (SELECT 1 FROM jobs other WHERE other.origin<>i.key AND other.thread=i.handoff_from)
+WHERE i.app=? AND i.tenant=? AND i.message=? AND i.key=? AND i.bound_thread=?`, origin.AppID, origin.Tenant, origin.MessageID, j.Origin, j.Thread).Scan(&previous, &sharedHistory)
+			switch err {
+			case nil:
+				header := privateRoutingContext
+				if sharedHistory {
+					header += sharedHistoryContext
+				} else if previous != "" {
+					header += "\n原私聊会话：codex://threads/" + previous
+				}
+				prompt = header + "\n\n" + prompt
+			case sql.ErrNoRows: // The reply targets another conversation.
+				if strings.HasPrefix(prompt, privateMessageHeader) {
+					prompt = "【回复历史消息】\n\n" + prompt
+				}
+			default:
+				return nil, err
+			}
+		} else if strings.HasPrefix(prompt, privateMessageHeader) {
+			prompt = "【群聊消息】\n\n" + prompt
+		}
 	}
 	return append([]codexInput{{Type: "text", Text: prompt}}, images...), nil
 }

@@ -287,6 +287,7 @@ type codexQuestion struct {
 }
 
 type codexItem struct {
+	*DelegationItem
 	Type      string          `json:"type"`
 	ClientID  string          `json:"clientId"`
 	Content   []codexInput    `json:"content"`
@@ -296,9 +297,8 @@ type codexItem struct {
 	Questions []codexQuestion `json:"questions"`
 }
 
-// UnmarshalJSON keeps only the type of items Brodge does not read. Other item
-// types reuse these field names with other shapes: reasoning content, for
-// example, is a list of strings.
+// Keep only the type of unrelated items. Different item types reuse fields
+// such as content and output with incompatible shapes.
 func (item *codexItem) UnmarshalJSON(data []byte) error {
 	var head struct {
 		Type string `json:"type"`
@@ -306,12 +306,20 @@ func (item *codexItem) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &head); err != nil {
 		return err
 	}
+	if head.Type == "mcpToolCall" || head.Type == "functionCallOutput" {
+		*item = codexItem{Type: head.Type, DelegationItem: decodeDelegationItem(data)}
+		return nil
+	}
 	if head.Type != "userMessage" && head.Type != "agentMessage" {
 		*item = codexItem{Type: head.Type}
 		return nil
 	}
 	type plain codexItem
-	return json.Unmarshal(data, (*plain)(item))
+	if err := json.Unmarshal(data, (*plain)(item)); err != nil {
+		return err
+	}
+	item.DelegationItem = nil
+	return nil
 }
 
 type codexTurn struct {

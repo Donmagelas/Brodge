@@ -82,6 +82,21 @@ func (m *ManagementServer) handleBoundConversation(w http.ResponseWriter, r *htt
 			return
 		}
 		if body.Action != "" {
+			if body.Action == "set_fallback" {
+				setter, ok := bound.(interface {
+					SetConversationFallback(context.Context, string, string) error
+				})
+				if !ok {
+					mgmtError(w, http.StatusBadRequest, "fallback unavailable")
+					return
+				}
+				if err := setter.SetConversationFallback(r.Context(), body.SessionKey, body.Thread); err != nil {
+					mgmtError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				mgmtOK(w, "fallback configured")
+				return
+			}
 			if body.Action == "inspect_composer" {
 				inspector, ok := bound.(interface {
 					InspectConversationComposer(context.Context) (any, error)

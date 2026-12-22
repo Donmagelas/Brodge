@@ -3,6 +3,7 @@ package codexdesktop
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA
 CREATE TABLE IF NOT EXISTS bindings (origin TEXT PRIMARY KEY,thread TEXT NOT NULL,revision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS binding_threads (origin TEXT NOT NULL,thread TEXT NOT NULL,PRIMARY KEY(origin,thread));
 INSERT OR IGNORE INTO binding_threads SELECT origin,thread FROM bindings;
+CREATE TABLE IF NOT EXISTS fallbacks (origin TEXT PRIMARY KEY,thread TEXT NOT NULL UNIQUE,FOREIGN KEY(origin,thread) REFERENCES binding_threads(origin,thread) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS inbox (app TEXT,tenant TEXT,message TEXT,source TEXT NOT NULL,key TEXT NOT NULL,platform TEXT NOT NULL,body TEXT NOT NULL,state TEXT NOT NULL,bound_thread TEXT NOT NULL DEFAULT '',bound_revision INTEGER NOT NULL DEFAULT 0,after_binding TEXT NOT NULL DEFAULT '',PRIMARY KEY(app,tenant,message));
 CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY,origin TEXT NOT NULL,source TEXT NOT NULL,platform TEXT NOT NULL,thread TEXT NOT NULL,revision INTEGER NOT NULL,prompt TEXT NOT NULL,client_message TEXT NOT NULL UNIQUE,turn TEXT NOT NULL DEFAULT '',state TEXT NOT NULL,owner TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY,job TEXT NOT NULL,kind TEXT NOT NULL,source TEXT NOT NULL,platform TEXT NOT NULL,body TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'ready',message TEXT NOT NULL DEFAULT '',first_attempt INTEGER NOT NULL DEFAULT 0,next_attempt INTEGER NOT NULL DEFAULT 0,UNIQUE(job,kind));
@@ -40,8 +42,12 @@ DROP INDEX IF EXISTS active_thread;
 CREATE UNIQUE INDEX IF NOT EXISTS submitting_thread ON jobs(thread) WHERE state IN ('submitting','submit_unknown');
 `
 
+const currentBinding = `SELECT b.thread,b.revision,COALESCE(f.handoff_from,'') FROM bindings b
+LEFT JOIN fallbacks f ON f.origin=b.origin AND f.thread=b.thread WHERE b.origin=?`
+
 type store struct{ db *sql.DB }
 type job struct {
+	Delegation                                                                      string // Optional private dispatch being followed, never a submission target.
 	ID, Origin, Source, Platform, Thread, Prompt, ClientMessage, Turn, State, Error string
 	Revision                                                                        int
 	Submitted                                                                       int64
@@ -79,7 +85,7 @@ func openStore(path string) (*store, error) {
 		db.Close()
 		return nil, err
 	}
-	for _, column := range []struct{ table, name, definition string }{{"inbox", "media", "TEXT NOT NULL DEFAULT '[]'"}, {"jobs", "media", "TEXT NOT NULL DEFAULT '[]'"}, {"jobs", "creation_seen", "TEXT NOT NULL DEFAULT ''"}, {"jobs", "submitted", "INTEGER NOT NULL DEFAULT 0"}} {
+	for _, column := range []struct{ table, name, definition string }{{"fallbacks", "handoff_from", "TEXT NOT NULL DEFAULT ''"}, {"inbox", "handoff_from", "TEXT NOT NULL DEFAULT ''"}, {"inbox", "media", "TEXT NOT NULL DEFAULT '[]'"}, {"jobs", "media", "TEXT NOT NULL DEFAULT '[]'"}, {"jobs", "creation_seen", "TEXT NOT NULL DEFAULT ''"}, {"jobs", "submitted", "INTEGER NOT NULL DEFAULT 0"}, {"jobs", "delegation", "TEXT NOT NULL DEFAULT ''"}} {
 		table := column.table
 		rows, e := db.Query("PRAGMA table_info(" + table + ")")
 		if e != nil {
@@ -161,9 +167,9 @@ func (s *store) ingest(p core.Platform, msg *core.Message) error {
 	if err != sql.ErrNoRows {
 		return err
 	}
-	var boundThread string
+	var boundThread, handoffFrom string
 	var boundRevision int
-	err = tx.QueryRow(`SELECT thread,revision FROM bindings WHERE origin=?`, originKey(o)).Scan(&boundThread, &boundRevision)
+	err = tx.QueryRow(currentBinding, originKey(o)).Scan(&boundThread, &boundRevision, &handoffFrom)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
@@ -181,7 +187,7 @@ func (s *store) ingest(p core.Platform, msg *core.Message) error {
 			return err
 		}
 		fields := strings.Fields(body)
-		if len(fields) > 0 && (strings.EqualFold(fields[0], "/bind") || strings.EqualFold(fields[0], "/switch")) {
+		if len(fields) > 0 && (strings.EqualFold(fields[0], "/bind") || strings.EqualFold(fields[0], "/switch") || strings.EqualFold(fields[0], "/fallback")) {
 			afterBinding = id
 		}
 		if boundThread == "" && !strings.HasPrefix(strings.TrimSpace(msg.Content), "/") && (previousState == "creating" || !strings.HasPrefix(strings.TrimSpace(body), "/")) {
@@ -193,7 +199,7 @@ func (s *store) ingest(p core.Platform, msg *core.Message) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO inbox(app,tenant,message,source,key,platform,body,state,bound_thread,bound_revision,after_binding,media) VALUES(?,?,?,?,?,?,?,'ready',?,?,?,?)`, o.AppID, o.Tenant, o.MessageID, source, originKey(o), p.Name(), msg.Content, boundThread, boundRevision, afterBinding, marshalMedia(msg.Media))
+	_, err = tx.Exec(`INSERT INTO inbox(app,tenant,message,source,key,platform,body,state,bound_thread,bound_revision,after_binding,media,handoff_from) VALUES(?,?,?,?,?,?,?,'ready',?,?,?,?,?)`, o.AppID, o.Tenant, o.MessageID, source, originKey(o), p.Name(), msg.Content, boundThread, boundRevision, afterBinding, marshalMedia(msg.Media), handoffFrom)
 	if err != nil {
 		return err
 	}
@@ -206,11 +212,11 @@ func (s *store) ingest(p core.Platform, msg *core.Message) error {
 }
 func scanJob(row interface{ Scan(...any) error }) (job, error) {
 	var j job
-	err := row.Scan(&j.ID, &j.Origin, &j.Source, &j.Platform, &j.Thread, &j.Revision, &j.Prompt, &j.ClientMessage, &j.Turn, &j.State, &j.Error, &j.Submitted)
+	err := row.Scan(&j.ID, &j.Origin, &j.Source, &j.Platform, &j.Thread, &j.Revision, &j.Prompt, &j.ClientMessage, &j.Turn, &j.State, &j.Error, &j.Submitted, &j.Delegation)
 	return j, err
 }
 
-const jobCols = `id,origin,source,platform,thread,revision,prompt,client_message,turn,state,error,submitted`
+const jobCols = `id,origin,source,platform,thread,revision,prompt,client_message,turn,state,error,submitted,delegation`
 
 // claim takes the oldest message of a conversation for submission. Messages of
 // one conversation enter Codex's queue in the order Brodge received them.
@@ -313,8 +319,28 @@ func (s *store) notice(j job, kind, text string) error {
 	return tx.Commit()
 }
 
+var errPrivateFallback = errors.New("这个备用会话已专用于其他聊天")
+
+func linkThread(tx *sql.Tx, key, thread string) error {
+	var reserved bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM fallbacks WHERE thread=? AND origin<>?)`, thread, key).Scan(&reserved); err != nil {
+		return err
+	}
+	if reserved {
+		return errPrivateFallback
+	}
+	_, err := tx.Exec(`INSERT OR IGNORE INTO binding_threads(origin,thread) VALUES(?,?)`, key, thread)
+	return err
+}
+
 func bindTx(tx *sql.Tx, key, thread string) error {
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO binding_threads(origin,thread) VALUES(?,?)`, key, thread); err != nil {
+	if err := linkThread(tx, key, thread); err != nil {
+		return err
+	}
+	// Remember where this entry came from when switching to standby. Repeating
+	// a switch to the same thread preserves the original handoff.
+	if _, err := tx.Exec(`UPDATE fallbacks SET handoff_from=COALESCE((SELECT thread FROM bindings WHERE origin=fallbacks.origin),'')
+WHERE origin=? AND thread=? AND thread IS NOT (SELECT thread FROM bindings WHERE origin=fallbacks.origin)`, key, thread); err != nil {
 		return err
 	}
 	_, err := tx.Exec(`INSERT INTO bindings VALUES(?,?,1) ON CONFLICT(origin) DO UPDATE SET thread=excluded.thread,revision=revision+1`, key, thread)

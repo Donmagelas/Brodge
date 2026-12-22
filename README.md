@@ -2,7 +2,11 @@
 
 在飞书中继续本机 Codex Desktop 会话。基于 cc-connect `dfad19415a38b00b2c5c288610784d1a7eef337f` 二开，保留上游来源与归属，Go module 暂沿用上游路径。
 
-只允许飞书应用创建者使用：可以私聊，也可以在任意已加入机器人的群内真实 @ 它，不设群白名单。不同入口独立绑定；`/bind codex://threads/...` 导入会话，`/list`、`/switch` 只操作该入口的关联会话，`/current` 查询当前绑定。收到消息加表情，任务结束后发送最终答案；图片和附件通过飞书官方 API 收发。Desktop 里的提问随结果以文字发到飞书，回复作为下一条消息进入同一会话。
+只允许飞书应用创建者使用：可以私聊，也可以在任意已加入机器人的群内真实 @ 它，不设群白名单。不同入口独立绑定；`/bind codex://threads/...` 导入会话，`/list`、`/switch` 只操作该入口的关联会话，`/current` 查询当前绑定。收到消息加表情，普通任务在同一张飞书卡片上更新进度和最终答案。执行时展开最近 6 步公开进度，结束后折叠，并显示耗时、工具次数和可读取的本轮模型名。长回复分段发送，图片和附件按原顺序投递。Desktop 里的提问随结果以文字发到飞书，回复作为下一条消息进入同一会话。
+
+私聊中，主会话新建一个本地执行会话或向已有会话补充要求后，原卡片显示对应执行回合的进度、耗时、工具次数、模型和最终结果。引用卡片继续提问仍由主会话接收。单轮派给多个会话时只展示主会话回复。
+
+可以先在 Desktop 用备用模型建一个独立会话，确认它能回答，再在 Brodge 管理页为对应的飞书聊天选择“设为备用会话”。登记后仍使用原会话。需要时在飞书单独发 `/fallback`，新消息才会进入备用会话。已接收的旧任务保留在原会话，切换回执会给出切回命令。在备用会话中引用原任务的报错并说明要核对什么，可以带上那一条原请求继续处理。
 
 Codex 的登录、API／网关、模型、技能和权限继续由 Desktop 管理。微信、Windows、Web 外观改版、定时任务和服务商管理不在当前范围。已有绑定的消息经 Desktop 自带的 `codex app-server` 加入该会话的 Codex 队列，再用 `codex://threads/wake/<id>` 让 Desktop 在后台执行，不切换窗口。无绑定的首条消息用 `codex://new?prompt=…` 在 Desktop 填好新聊天，再用 macOS 辅助功能按一次 Cmd+Enter 发送，新会话落在 Desktop 当前选中的项目里，Desktop 会切到前台。创建期间请暂时不要操作 Desktop 的窗口和输入框，页面或焦点变化时 Brodge 不会发送。仅 `/new` 暂缓。
 
@@ -32,3 +36,14 @@ Mac 打包复用固定签名证书，禁止临时签名回退。`sign-macos.sh -
 不带参数时，Brodge 自己的配置和状态放在 `~/Library/Application Support/Brodge`。新安装可以在 Web 扫码、私聊配对并启用机器人；已有配置用 `--config` 显式沿用。`--no-browser` 可只启动后台。Web 默认地址 `http://127.0.0.1:18789`，自动启动使用一次性登录码，管理 API 仍需认证。
 
 当前仅 macOS，源码见 https://github.com/Donmagelas/Brodge 。源码构建需要 Go 1.25、Node.js 和 Xcode Command Line Tools（用于应用打开／重开的原生事件支持）。配置示例见 [config.example.toml](config.example.toml)。实施状态、测试证据和真实联调缺口见 [implementation.md](docs/changes/im-conversations-media/implementation.md)。
+
+## 开发约定
+
+实现以当前飞书需求为限。评估新方案时指出具体问题，只引入确有需要的组件和 IM 接口。其他 IM、通用 agent 生命周期、服务商、技能管理和用户定时任务留到有明确需求时再做。
+
+- `cmd/brodge` 依赖 `config`、`core`、`agent` 和 `platform`。仓库内部，`agent` 和 `platform` 只依赖 `core`，`core` 不导入具体适配器。
+- Codex Desktop 负责加载会话、发起和控制回合，并管理现有登录、API、网关、模型和权限。Brodge 不读取或复制 Codex auth。它调用 Desktop 自带的 `codex app-server` 时只使用 `thread/queue/add`、`thread/queue/list` 和 `thread/turns/list`。
+- 校验消息来源后，先将消息写入 SQLite，再执行后续操作。内存去重、启动后台任务后即返回、按时间戳丢弃消息都不能代替持久化。恢复时若提交结果不确定，只核对 Codex 队列和会话历史，避免重复执行。回复发回原聊天，重试沿用同一个 UUID。
+- 管理接口只监听本机回环地址，并要求 token 认证。日志中不得包含凭据或原始 SDK 消息。
+
+新增行为和修复缺陷都要有回归测试。多步骤会话用 `agent/codexdesktop/desktop_test.go` 中的 `TestCUJ` 验证，使用真实 SQLite，模拟 codex app-server 和 IM 接口。改动后运行 `go test ./...`、`go vet ./...`、`npm run build --prefix web`，必要时运行 `go test -race ./...`，并检查 diff。真实联调只使用用户明确授权的可丢弃会话和 IM 入口，报告里写清实际验证过的范围。

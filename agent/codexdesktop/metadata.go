@@ -17,6 +17,7 @@ import (
 
 type threadMetadata struct {
 	title, query string
+	rollout      string
 	modified     time.Time // last write to the conversation's history file
 }
 type queryPreview struct {
@@ -153,13 +154,14 @@ func readDesktopMetadata(ctx context.Context, root string, ids []string, cache m
 		// history directories. Never follow an arbitrary path or inspect auth files.
 		if historyPath(root, path) {
 			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				m.rollout = path
 				m.modified = info.ModTime()
 				old, ok := cache[path]
 				// Callers without a preview cache only need the write time.
 				if ok && old.size == info.Size() && old.modified.Equal(info.ModTime()) {
 					m.query = old.text
 				} else if cache != nil {
-					if text, err := lastUserQuery(ctx, path, info.Size()); err == nil {
+					if text, err := lastRolloutValue(ctx, path, info.Size(), rolloutUserText); err == nil {
 						m.query = previewText(text, 240)
 						cache[path] = queryPreview{info.Size(), info.ModTime(), m.query}
 					}
@@ -187,9 +189,8 @@ func historyPath(root, path string) bool {
 	return strings.HasPrefix(rel, "sessions"+string(filepath.Separator)) || strings.HasPrefix(rel, "archived_sessions"+string(filepath.Separator))
 }
 
-// Walk backward in chunks, stopping at the most recent real user message.
-// A long assistant/tool turn cannot be mistaken for the last user query.
-func lastUserQuery(ctx context.Context, path string, end int64) (string, error) {
+// Walk backward in chunks, stopping at the most recent matching record.
+func lastRolloutValue(ctx context.Context, path string, end int64, match func([]byte) string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -214,7 +215,7 @@ func lastUserQuery(ctx context.Context, path string, end int64) (string, error) 
 			first = 0
 		}
 		for i := len(lines) - 1; i >= first; i-- {
-			if text := rolloutUserText(lines[i]); text != "" {
+			if text := match(lines[i]); text != "" {
 				return text, nil
 			}
 		}
@@ -302,6 +303,11 @@ func messagePreview(prompt, rawMedia string) string {
 }
 
 func previewText(text string, limit int) string {
+	if strings.HasPrefix(text, privateMessageHeader+"\n") {
+		if _, body, ok := strings.Cut(text, "\n\n"); ok {
+			text = body
+		}
+	}
 	// Native first-message wrappers contain paths before the user's request.
 	if strings.HasPrefix(text, "# Files mentioned by the user:") {
 		if _, request, ok := strings.Cut(text, "## My request:"); ok {

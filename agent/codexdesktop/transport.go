@@ -50,6 +50,7 @@ func lasted(failures map[string]failure, key string, rejected bool) time.Duratio
 // watchState is owned by the worker goroutine. Losing it on restart costs at
 // most one extra wake or a delayed notice.
 type watchState struct {
+	cardRead   map[string]time.Time // job: last rollout change reflected in the card
 	retryAt    map[string]time.Time // job: Codex did not take it; do not submit before this time
 	submitFail map[string]failure   // job: submissions that Codex did not take
 	readFail   map[string]failure   // job: failed reads of the history or queue it depends on
@@ -59,7 +60,7 @@ type watchState struct {
 }
 
 func newWatchState() watchState {
-	return watchState{retryAt: map[string]time.Time{}, submitFail: map[string]failure{}, readFail: map[string]failure{}, missedAt: map[string]time.Time{}, idleAt: map[string]time.Time{}, wokeAt: map[string]time.Time{}}
+	return watchState{cardRead: map[string]time.Time{}, retryAt: map[string]time.Time{}, submitFail: map[string]failure{}, readFail: map[string]failure{}, missedAt: map[string]time.Time{}, idleAt: map[string]time.Time{}, wokeAt: map[string]time.Time{}}
 }
 
 func (a *Agent) step(ctx context.Context) error {
@@ -93,12 +94,17 @@ func (a *Agent) watchJobs(ctx context.Context) error {
 		return err
 	}
 	var threads []string
+	var delegated []job
 	byThread := map[string][]job{}
 	for rows.Next() {
 		j, e := scanJob(rows)
 		if e != nil {
 			rows.Close()
 			return e
+		}
+		if j.Delegation != "" {
+			delegated = append(delegated, j)
+			continue
 		}
 		if byThread[j.Thread] == nil {
 			threads = append(threads, j.Thread)
@@ -112,6 +118,11 @@ func (a *Agent) watchJobs(ctx context.Context) error {
 	}
 	for _, thread := range threads {
 		if err = a.watchThread(ctx, thread, byThread[thread]); err != nil {
+			return err
+		}
+	}
+	for _, j := range delegated {
+		if err = a.watchDelegation(ctx, j); err != nil {
 			return err
 		}
 	}
@@ -231,7 +242,8 @@ func (a *Agent) watchThread(ctx context.Context, thread string, jobs []job) erro
 	if err != nil {
 		return a.readFailed(jobs, err)
 	}
-	activity := a.threadActivity(ctx, thread, turns)
+	metadata := readDesktopMetadata(ctx, a.metadataRoot, []string{thread}, nil)[thread]
+	activity := threadActivity(metadata, turns)
 	latestDone := len(turns) == 0 || turns[0].CompletedAt != 0
 	var waiting []job
 	for _, j := range jobs {
@@ -261,6 +273,18 @@ func (a *Agent) watchThread(ctx context.Context, thread string, jobs []job) erro
 			}
 		}
 		delete(a.watch.readFail, j.ID)
+		if t.CompletedAt != 0 {
+			following, err := a.beginDelegation(j, t)
+			if err != nil {
+				return err
+			}
+			if following {
+				continue
+			}
+		}
+		if err = a.refreshCard(ctx, j, t, metadata); err != nil {
+			return err
+		}
 		if err = a.watchTurn(j, t, index > 0, activity); err != nil {
 			return err
 		}
@@ -333,8 +357,12 @@ func (a *Agent) readFailed(jobs []job, cause error) error {
 // watchTurn follows the turn that runs a message. superseded means a later
 // turn has started in the conversation.
 func (a *Agent) watchTurn(j job, t codexTurn, superseded bool, activity time.Time) error {
-	if j.State != "running" || j.Turn != t.ID || j.Error != "" {
-		if _, err := a.store.db.Exec(`UPDATE jobs SET state='running',turn=?,error='' WHERE id=?`, t.ID, j.ID); err != nil {
+	turnID := t.ID
+	if j.Delegation != "" {
+		turnID = j.Turn // Replies still belong to the dispatching conversation.
+	}
+	if j.State != "running" || j.Turn != turnID || j.Error != "" {
+		if _, err := a.store.db.Exec(`UPDATE jobs SET state='running',turn=?,error='' WHERE id=?`, turnID, j.ID); err != nil {
 			return err
 		}
 	}
@@ -355,6 +383,10 @@ func (a *Agent) watchTurn(j job, t codexTurn, superseded bool, activity time.Tim
 		// Desktop left this turn without completing it.
 		return a.finishResult(j, "Desktop 没有完成这一轮，没有取得结果。需要的话请重新发送。", "incomplete")
 	}
+	return a.checkStalled(j, activity)
+}
+
+func (a *Agent) checkStalled(j job, activity time.Time) error {
 	if time.Since(activity) >= 30*time.Minute {
 		return a.store.notice(j, noticeStalled, "这一轮已经 30 分钟没有进展。如果 Desktop 在等待授权或回答，需要在 Desktop 里处理。")
 	}
@@ -408,8 +440,8 @@ func (a *Agent) wake(ctx context.Context, thread string) {
 }
 
 // threadActivity is the last write to the conversation's history file.
-func (a *Agent) threadActivity(ctx context.Context, thread string, turns []codexTurn) time.Time {
-	if m := readDesktopMetadata(ctx, a.metadataRoot, []string{thread}, nil)[thread]; !m.modified.IsZero() {
+func threadActivity(m threadMetadata, turns []codexTurn) time.Time {
+	if !m.modified.IsZero() {
 		return m.modified
 	}
 	if len(turns) > 0 && turns[0].StartedAt > 0 {

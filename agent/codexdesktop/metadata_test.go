@@ -17,6 +17,7 @@ func TestMessagePreviewTextAndMedia(t *testing.T) {
 		{"", `[{"kind":"file","name":"/private/cache/计划.pdf","path":"/private/cache/file","key":"private-key"}]`, "[附件：计划.pdf]"},
 		{"", `[{"kind":"file"}]`, "[附件]"},
 		{"", "[]", "（无文字消息）"},
+		{"【Brodge 飞书私聊】\n原私聊会话：codex://threads/T1\n\n进展怎样", "[]", "进展怎样"},
 		{"仍显示原消息", "invalid-json", "仍显示原消息"},
 		{"# Files mentioned by the user:\n/private/cache/report\n## My request:\n看一下报告", "[]", "看一下报告"},
 	} {

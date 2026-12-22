@@ -249,11 +249,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Conversación actual de Codex: %s",
 	},
 	MsgDesktopHelp: {
-		LangChinese:            "/bind 会话链接：加入已有会话并绑定\n/list：本入口的会话\n/switch 会话ID：切换\n/current：当前会话\n其他文字交给当前 Codex 会话。未绑定时 Brodge 会在 Desktop 当前选中的项目里新建会话，Desktop 会切到前台。模型和权限仍在 Desktop 管理。",
-		LangEnglish:            "/bind conversation-link: add and bind an existing chat\n/list: chats linked to this entry\n/switch ID: switch\n/current: current chat\nOther text goes to the current Codex chat. If unbound, Brodge creates a chat in the project currently selected in Desktop and brings Desktop to the front. Manage models and permissions in Desktop.",
-		LangTraditionalChinese: "/bind 會話連結：綁定\n/list：授權會話\n/switch 會話ID：切換\n/current：目前會話\n其他文字交給綁定的 Codex 會話。模型、權限和新會話在 Desktop 管理。",
-		LangJapanese:           "/bind 会話リンク：関連付け\n/list：許可された会話\n/switch ID：切り替え\n/current：現在の会話\n他のテキストは関連付けた Codex の会話に送ります。モデル、権限、新規会話は Desktop で管理します。",
-		LangSpanish:            "/bind enlace: vincular\n/list: conversaciones autorizadas\n/switch ID: cambiar\n/current: conversación actual\nEl texto se envía a la conversación vinculada. Gestione modelos, permisos y nuevas conversaciones en Desktop.",
+		LangChinese:            "/bind 会话链接：加入已有会话并绑定\n/list：本入口的会话\n/switch 会话ID：切换\n/fallback：切到备用会话\n/current：当前会话\n其他文字交给当前 Codex 会话。未绑定时 Brodge 会在 Desktop 当前选中的项目里新建会话，Desktop 会切到前台。模型和权限仍在 Desktop 管理。",
+		LangEnglish:            "/bind conversation-link: add and bind an existing chat\n/list: chats linked to this entry\n/switch ID: switch\n/fallback: switch to the prepared fallback chat\n/current: current chat\nOther text goes to the current Codex chat. If unbound, Brodge creates a chat in the project currently selected in Desktop and brings Desktop to the front. Manage models and permissions in Desktop.",
+		LangTraditionalChinese: "/bind 會話連結：綁定\n/list：授權會話\n/switch 會話ID：切換\n/fallback：切到備用會話\n/current：目前會話\n其他文字交給綁定的 Codex 會話。模型、權限和新會話在 Desktop 管理。",
+		LangJapanese:           "/bind 会話リンク：関連付け\n/list：許可された会話\n/switch ID：切り替え\n/fallback：予備の会話に切り替える\n/current：現在の会話\n他のテキストは関連付けた Codex の会話に送ります。モデル、権限、新規会話は Desktop で管理します。",
+		LangSpanish:            "/bind enlace: vincular\n/list: conversaciones autorizadas\n/switch ID: cambiar\n/fallback: cambiar a la conversación de respaldo\n/current: conversación actual\nEl texto se envía a la conversación vinculada. Gestione modelos, permisos y nuevas conversaciones en Desktop.",
 	},
 	MsgDesktopText: {
 		LangChinese:            "请输入文字。",

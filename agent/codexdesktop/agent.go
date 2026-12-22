@@ -234,21 +234,59 @@ func (a *Agent) HandleConversation(ctx context.Context, p core.Platform, msg *co
 	return a.store.ingest(p, msg)
 }
 func (a *Agent) BindConversation(ctx context.Context, key, thread string) error {
-	thread, err := parseThread(thread)
+	thread, err := a.checkedBinding(ctx, key, thread)
 	if err != nil {
 		return err
 	}
+	return a.store.bind(key, thread)
+}
+
+func (a *Agent) checkedBinding(ctx context.Context, key, thread string) (string, error) {
+	thread, err := parseThread(thread)
+	if err != nil {
+		return "", err
+	}
 	var known int
 	if err = a.store.db.QueryRow(`SELECT count(*) FROM inbox WHERE key=?`, key).Scan(&known); err != nil {
-		return err
+		return "", err
 	}
 	if known == 0 {
-		return fmt.Errorf("入口尚未认证，请先完成飞书私聊配对，或在群内 @ 机器人发送 /bind 会话链接")
+		return "", fmt.Errorf("入口尚未认证，请先完成飞书私聊配对，或在群内 @ 机器人发送 /bind 会话链接")
 	}
 	if err = a.codex.checkThread(ctx, thread); err != nil {
-		return fmt.Errorf("无法读取这个 Desktop 会话：%w", err)
+		return "", fmt.Errorf("无法读取这个 Desktop 会话：%w", err)
 	}
-	return a.store.bind(key, thread)
+	return thread, nil
+}
+
+func (a *Agent) SetConversationFallback(ctx context.Context, key, thread string) error {
+	thread, err := a.checkedBinding(ctx, key, thread)
+	if err != nil {
+		return err
+	}
+	if _, err = a.codex.queued(ctx, thread); err != nil {
+		return fmt.Errorf("备用会话队列不可用：%w", err)
+	}
+	tx, err := a.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var shared bool
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM binding_threads WHERE thread=?1 AND origin<>?2)
+OR EXISTS(SELECT 1 FROM jobs WHERE thread=?1 AND origin<>?2)`, thread, key).Scan(&shared); err != nil {
+		return err
+	}
+	if shared {
+		return fmt.Errorf("该会话与其他聊天共用或保留了其他聊天的任务，请选择独立的备用会话")
+	}
+	if err = linkThread(tx, key, thread); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO fallbacks(origin,thread) VALUES(?,?) ON CONFLICT(origin) DO UPDATE SET thread=excluded.thread,handoff_from='' WHERE fallbacks.thread<>excluded.thread`, key, thread); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (a *Agent) UnbindConversation(ctx context.Context, key, thread string) error {
@@ -334,7 +372,7 @@ func (a *Agent) BindPairedConversation(ctx context.Context, p core.Platform, ori
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
-	if _, err = tx.Exec(`INSERT OR IGNORE INTO binding_threads VALUES(?,?)`, key, thread); err != nil {
+	if err = linkThread(tx, key, thread); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`INSERT INTO bindings VALUES(?,?,1) ON CONFLICT(origin) DO NOTHING`, key, thread); err != nil {
@@ -374,17 +412,17 @@ func (a *Agent) ConversationState() any {
 			out[name] = entries
 		}
 	}
-	query("bindings", `SELECT i.source,i.platform,COALESCE(b.thread,''),COALESCE(b.revision,0) FROM inbox i LEFT JOIN bindings b ON b.origin=i.key GROUP BY i.key ORDER BY i.rowid`, func(rows *sql.Rows) (any, error) {
-		var source, platform, thread string
+	query("bindings", `SELECT i.source,i.platform,COALESCE(b.thread,''),COALESCE(b.revision,0),COALESCE(f.thread,'') FROM inbox i LEFT JOIN bindings b ON b.origin=i.key LEFT JOIN fallbacks f ON f.origin=i.key GROUP BY i.key ORDER BY i.rowid`, func(rows *sql.Rows) (any, error) {
+		var source, platform, thread, fallback string
 		var rev int
-		if err := rows.Scan(&source, &platform, &thread, &rev); err != nil {
+		if err := rows.Scan(&source, &platform, &thread, &rev, &fallback); err != nil {
 			return nil, err
 		}
 		var o core.ConversationOrigin
 		if err := json.Unmarshal([]byte(source), &o); err != nil {
 			return nil, err
 		}
-		return map[string]any{"session_key": originKey(o), "chat": o.ChatID, "chat_type": o.ChatType, "actor": o.Actor, "thread": thread, "revision": rev, "source": o, "platform": platform}, nil
+		return map[string]any{"session_key": originKey(o), "chat": o.ChatID, "chat_type": o.ChatType, "actor": o.Actor, "thread": thread, "revision": rev, "fallback_thread": fallback, "source": o, "platform": platform}, nil
 	})
 	query("conversations", `SELECT origin,thread FROM binding_threads ORDER BY rowid`, func(rows *sql.Rows) (any, error) {
 		var key, thread string
@@ -417,16 +455,19 @@ ROW_NUMBER() OVER (PARTITION BY origin,thread ORDER BY rowid DESC) AS recent FRO
 	return out
 }
 func (a *Agent) flushOutbox(ctx context.Context) error {
-	var id, source, platform, body, state, kind string
+	var id, source, platform, body, state, kind, message string
 	var first, next int64
-	err := a.store.db.QueryRow(`SELECT id,source,platform,body,state,first_attempt,next_attempt,kind FROM outbox o WHERE state IN ('ready','uncertain') AND next_attempt<=? AND NOT EXISTS(SELECT 1 FROM outbox prior WHERE prior.job=o.job AND prior.rowid<o.rowid AND prior.state NOT IN ('sent','skipped') AND prior.kind NOT IN ('reaction',`+noticeKinds+`)) ORDER BY rowid LIMIT 1`, time.Now().Unix()).Scan(&id, &source, &platform, &body, &state, &first, &next, &kind)
+	err := a.store.db.QueryRow(`SELECT id,source,platform,body,state,first_attempt,next_attempt,kind,message FROM outbox o WHERE state IN ('ready','uncertain') AND next_attempt<=? AND NOT EXISTS(SELECT 1 FROM outbox prior WHERE prior.job=o.job AND prior.rowid<o.rowid AND prior.state NOT IN ('sent','skipped') AND prior.kind NOT IN ('reaction','card',`+noticeKinds+`)) ORDER BY rowid LIMIT 1`, time.Now().Unix()).Scan(&id, &source, &platform, &body, &state, &first, &next, &kind, &message)
 	if err == sql.ErrNoRows {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if first != 0 && time.Now().Unix()-first >= 3500 {
+	if first != 0 && time.Now().Unix()-first >= 3500 && message == "" {
+		if kind == "card" || kind == "result:card" {
+			return a.cardFallback(id, kind, body)
+		}
 		_, err = a.store.db.Exec(`UPDATE outbox SET state='reconcile' WHERE id=?`, id)
 		return err
 	}
@@ -478,6 +519,7 @@ func (a *Agent) flushOutbox(ctx context.Context) error {
 			}
 		}
 	}
+	retrying := first != 0
 	if first == 0 {
 		first = time.Now().Unix()
 	}
@@ -493,7 +535,14 @@ func (a *Agent) flushOutbox(ctx context.Context) error {
 	defer cancel()
 	var receipt string
 	var sendErr error
-	if kind == "reaction" {
+	isCard := kind == "card" || kind == "result:card"
+	if isCard {
+		cards, supported := p.(core.ConversationCardPlatform)
+		if !supported {
+			return a.cardFallback(id, kind, body)
+		}
+		receipt, sendErr = sendCard(sendCtx, cards, origin, id, message, body, retrying)
+	} else if kind == "reaction" {
 		if reactor, ok := p.(core.ConversationReactor); ok {
 			receipt, sendErr = reactor.ReactConversation(sendCtx, origin, body)
 		} else {
@@ -519,6 +568,15 @@ func (a *Agent) flushOutbox(ctx context.Context) error {
 			status = "uncertain"
 		default:
 			status = "blocked"
+		}
+	}
+	if isCard && status == "blocked" {
+		switch delivery.Code {
+		case 99991400, 99991401:
+			status = "ready"
+		default:
+			slog.Warn("desktop card rejected", "kind", kind, "code", delivery.Code)
+			return a.cardFallback(id, kind, body)
 		}
 	}
 	_, err = a.store.db.Exec(`UPDATE outbox SET state=?,next_attempt=? WHERE id=?`, status, time.Now().Unix()+15, id)

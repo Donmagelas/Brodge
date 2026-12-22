@@ -6,7 +6,7 @@ import DesktopFeishuSetup from './DesktopFeishuSetup';
 import type { FeishuConnectionStatus } from './DesktopFeishuSetup';
 
 type Conversation = { session_key: string; thread: string; title: string; latest_query: string };
-type Binding = { session_key: string; chat: string; actor: string; display_name: string; thread: string; revision: number };
+type Binding = { session_key: string; chat: string; actor: string; display_name: string; thread: string; revision: number; fallback_thread: string };
 type State = {
   error?: string;
   allowed_threads: string[];
@@ -42,9 +42,9 @@ export default function DesktopConversation({ name, feishuConnectionStatus }: { 
     refresh(); const timer = setInterval(refresh, 3000);
     return () => { active = false; clearInterval(timer); };
   }, [name]);
-  const bind = async (sessionKey = key, threadID = thread) => {
+  const bind = async (sessionKey = key, threadID = thread, action?: 'set_fallback') => {
     setSaving(true);
-    try { await api.post(`/projects/${encodeURIComponent(name)}/conversation`, { session_key: sessionKey, thread: threadID }); setError(''); await load(); }
+    try { await api.post(`/projects/${encodeURIComponent(name)}/conversation`, { session_key: sessionKey, thread: threadID, action }); setError(''); await load(); }
     catch (e: any) { setError(e.message); }
     finally { setSaving(false); }
   };
@@ -116,7 +116,10 @@ export default function DesktopConversation({ name, feishuConnectionStatus }: { 
           {state?.bindings.map(b => <option key={b.session_key} value={b.session_key}>{b.display_name}</option>)}
         </select>
       </label>
-      <Button onClick={() => bind()} className="mt-3" disabled={!key || !thread || saving}>{t('desktop.bind')}</Button>{error && <p className="text-red-500 mt-2">{error}</p>}
+      <div className="flex gap-2 mt-3">
+        <Button onClick={() => bind()} disabled={!key || !thread || saving}>{t('desktop.bind')}</Button>
+        <Button variant="secondary" onClick={() => bind(key, thread, 'set_fallback')} disabled={!key || !thread || saving}>设为备用会话</Button>
+      </div>{error && <p className="text-red-500 mt-2">{error}</p>}
       <details className="text-xs text-gray-500 mt-3"><summary className="cursor-pointer">连接详情</summary><p className="break-all mt-1">{t('desktop.allowed')}：{state?.allowed_threads.join(', ')}</p></details>
       {state && <p className="text-xs text-gray-500">Brodge 辅助功能权限：{state.accessibility_granted ? '已允许' : '尚未允许（自动新建会话需要）'}</p>}
       {newMessages.length > 0 && <details className="mt-3 text-gray-600 dark:text-gray-300"><summary className="text-sm cursor-pointer">新建会话状态（{newMessages.length}）</summary>{renderMessages(newMessages, true)}</details>}
@@ -134,7 +137,7 @@ export default function DesktopConversation({ name, feishuConnectionStatus }: { 
               const messages = state.messages.filter(m => m.session_key === b.session_key && m.thread === c.thread);
               return <div key={c.thread} className="rounded-lg bg-gray-50 dark:bg-white/5 p-3 text-sm">
                 <div className="flex items-start justify-between gap-3 flex-wrap">
-                  <p className="font-medium break-words min-w-0 flex-1">{conversations.length > 1 && `${index + 1}. `}{c.title || '未命名会话'}{c.thread === b.thread && <span className="text-xs text-emerald-600 dark:text-emerald-400 ml-2">当前</span>}</p>
+                  <p className="font-medium break-words min-w-0 flex-1">{conversations.length > 1 && `${index + 1}. `}{c.title || '未命名会话'}{c.thread === b.thread && <span className="text-xs text-emerald-600 dark:text-emerald-400 ml-2">当前</span>}{c.thread === b.fallback_thread && <span className="ml-2 text-xs">备用</span>}</p>
                   <div className="flex gap-2 shrink-0">
                     {c.thread !== b.thread && <Button size="sm" variant="secondary" disabled={saving} onClick={() => bind(b.session_key, c.thread)}>切换到此会话</Button>}
                     <Button size="sm" variant="danger" disabled={saving} onClick={() => setRemoving(c)}>解除绑定</Button>
