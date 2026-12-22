@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -44,6 +45,63 @@ func startCardTask(t *testing.T, p *cardPlatform) (*Agent, *fakeCodex) {
 	accept(t, a, p, msg)
 	step(t, a)
 	return a, f
+}
+
+func TestCardClockRefreshesWithoutInventingProgress(t *testing.T) {
+	card := core.ConversationCard{StartedAt: 100, Steps: []string{"正在核对"}, StepCount: 1}
+	updateCardClock(&card, core.ConversationCard{}, 105)
+	for _, check := range []struct{ now, want int64 }{{119, 105}, {121, 121}, {134, 121}, {135, 135}, {181, 181}} {
+		previous := card
+		updateCardClock(&card, previous, check.now)
+		if card.RefreshedAt != check.want || card.LastProgressAt != 105 {
+			t.Fatalf("at %d: %+v", check.now, card)
+		}
+	}
+	previous := card
+	card.Tools++
+	updateCardClock(&card, previous, 182)
+	if card.RefreshedAt != 182 || card.LastProgressAt != 182 {
+		t.Fatal("tool progress did not refresh immediately", card)
+	}
+	previous = card
+	card.CompletedAt = 185
+	updateCardClock(&card, previous, 215)
+	if card.RefreshedAt != 182 {
+		t.Fatal("completed card kept ticking", card)
+	}
+}
+
+func TestCUJ_CardClockKeepsCachedStepsAndReceipt(t *testing.T) {
+	p := &cardPlatform{}
+	a, _ := startCardTask(t, p)
+	j, err := scanJob(a.store.db.QueryRow(`SELECT ` + jobCols + ` FROM jobs`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	old := core.ConversationCard{Title: "测试", StartedAt: now - 70, LastProgressAt: now - 35, RefreshedAt: now - 20, Steps: []string{"正在读取"}, StepCount: 1, Tools: 2}
+	if _, err = a.store.db.Exec(`UPDATE outbox SET body=? WHERE job=? AND kind='card'`, marshal(old), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	m := threadMetadata{modified: time.Unix(now-35, 0)}
+	a.watch.cardRead[j.ID] = m.modified
+	summary := codexTurn{ID: j.Turn, StartedAt: old.StartedAt}
+	n := len(p.updates)
+	for range 2 {
+		if err = a.refreshCard(context.Background(), j, summary, m); err != nil {
+			t.Fatal(err)
+		}
+		if err = a.flushOutbox(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(p.updates) != n+1 || len(p.opened) != 1 {
+		t.Fatal(p.updates, p.opened)
+	}
+	last := p.updates[n]
+	if last.RefreshedAt < now || last.LastProgressAt != old.LastProgressAt || last.Tools != 2 || len(last.Steps) != 1 || last.Steps[0] != "正在读取" {
+		t.Fatal(last)
+	}
 }
 
 func TestCUJ_CardProgressAndFinalShareReceipt(t *testing.T) {

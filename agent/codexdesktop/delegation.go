@@ -171,6 +171,9 @@ func (a *Agent) watchDelegation(ctx context.Context, j job) error {
 			return a.readFailed([]job{j}, err)
 		}
 		if len(page.Data) == 1 && page.Data[0].ID == d.Turn && page.Data[0].CompletedAt == 0 {
+			if err := a.refreshCard(ctx, j, page.Data[0], m); err != nil {
+				return err
+			}
 			return a.checkStalled(j, m.modified)
 		}
 	}

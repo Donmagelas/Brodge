@@ -49,8 +49,12 @@ func renderCard(c core.ConversationCard) string {
 	case c.Dispatch != "":
 		status = "⏳ 执行中"
 	}
-	if c.Done && c.StartedAt > 0 && c.CompletedAt >= c.StartedAt {
-		status += " · " + (time.Duration(c.CompletedAt-c.StartedAt) * time.Second).String()
+	end := c.CompletedAt
+	if !c.Done {
+		end = c.RefreshedAt
+	}
+	if c.StartedAt > 0 && end >= c.StartedAt {
+		status += " · " + (time.Duration(end-c.StartedAt) * time.Second).String()
 	}
 	if c.Title != "" {
 		status += " · " + c.Title
@@ -77,6 +81,15 @@ func renderCard(c core.ConversationCard) string {
 	}
 	if c.Done {
 		elements = append(elements, element{"tag": "markdown", "content": c.Answer})
+	} else if c.StepCount > 0 && c.LastProgressAt > 0 && c.RefreshedAt >= c.LastProgressAt {
+		age := c.RefreshedAt - c.LastProgressAt
+		progress := "刚刚有新进展"
+		if age >= 60 {
+			progress = fmt.Sprintf("上次进展 %d 分 %d 秒前", age/60, age%60)
+		} else if age > 0 {
+			progress = fmt.Sprintf("上次进展 %d 秒前", age)
+		}
+		elements = append(elements, element{"tag": "markdown", "content": "<font color='grey'>🕐 " + progress + "</font>"})
 	} else {
 		elements = append(elements, element{"tag": "markdown", "content": "<font color='grey'>等待回答…</font>"})
 	}

@@ -74,6 +74,8 @@ type ConversationCard struct {
 	Steps                  []string
 	StepCount, Tools       int
 	StartedAt, CompletedAt int64
+	RefreshedAt            int64 `json:",omitempty"`
+	LastProgressAt         int64 `json:",omitempty"`
 	Done, Failed           bool
 	TrackingLost           bool `json:",omitempty"`
 }

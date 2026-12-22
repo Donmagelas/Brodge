@@ -494,6 +494,25 @@ func TestConversationChatNameUsesVerifiedOriginAndCachesOfficialMetadata(t *test
 	}
 }
 
+func TestCardShowsElapsedAndAgeOnlyWhileRunning(t *testing.T) {
+	card := core.ConversationCard{StartedAt: 100, RefreshedAt: 295, LastProgressAt: 263, StepCount: 1, Steps: []string{"正在检查"}, Dispatch: "create_thread"}
+	body := renderCard(card)
+	if !strings.Contains(body, "执行中 · 3m15s") || !strings.Contains(body, "上次进展 32 秒前") {
+		t.Fatal(body)
+	}
+	card.Dispatch = ""
+	card.RefreshedAt = 330
+	body = renderCard(card)
+	if !strings.Contains(body, "处理中 · 3m50s") || !strings.Contains(body, "上次进展 1 分 7 秒前") {
+		t.Fatal(body)
+	}
+	card.Done, card.CompletedAt, card.Answer = true, 335, "完成"
+	body = renderCard(card)
+	if !strings.Contains(body, "已完成 · 3m55s") || strings.Contains(body, "上次进展") {
+		t.Fatal(body)
+	}
+}
+
 func TestDelegatedCardHidesDesktopReceipt(t *testing.T) {
 	card := core.ConversationCard{Title: "青柚", Dispatch: "[查看执行会话](codex://threads/local-id)"}
 	for _, status := range []string{"已派发", "执行中", "已完成", "跟踪中断"} {

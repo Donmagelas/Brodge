@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -124,6 +125,29 @@ func cardProgress(title string, t codexTurn) core.ConversationCard {
 	return card
 }
 
+// Tick on the existing worker poll. A clock edit must never look like new
+// progress. Both timestamps survive restarts in the existing outbox body.
+func updateCardClock(card *core.ConversationCard, previous core.ConversationCard, now int64) {
+	if card.StartedAt == 0 || card.CompletedAt != 0 || card.Done {
+		return
+	}
+	if card.StartedAt != previous.StartedAt || card.StepCount != previous.StepCount ||
+		card.Tools != previous.Tools || !slices.Equal(card.Steps, previous.Steps) {
+		card.LastProgressAt = now
+		card.RefreshedAt = now
+		return
+	}
+	card.LastProgressAt = max(previous.LastProgressAt, card.StartedAt)
+	// Anchor to the last progress event so a two-second poll doesn't add
+	// a second of drift to every 15-second interval.
+	const intervalSeconds = 15
+	card.RefreshedAt = previous.RefreshedAt
+	lastTick := (previous.RefreshedAt - card.LastProgressAt) / intervalSeconds
+	if previous.RefreshedAt == 0 || now >= card.LastProgressAt+(lastTick+1)*intervalSeconds {
+		card.RefreshedAt = now
+	}
+}
+
 func (a *Agent) refreshCard(ctx context.Context, j job, t codexTurn, m threadMetadata) error {
 	var body string
 	err := a.store.db.QueryRow(`SELECT body FROM outbox WHERE job=? AND kind='card' AND state IN ('sent','ready','uncertain')`, j.ID).Scan(&body)
@@ -137,24 +161,26 @@ func (a *Agent) refreshCard(ctx context.Context, j job, t codexTurn, m threadMet
 	if err = json.Unmarshal([]byte(body), &previous); err != nil {
 		return err
 	}
-	if t.CompletedAt == 0 && j.Delegation == "" {
+	unchanged := t.CompletedAt == 0 && !m.modified.IsZero() && a.watch.cardRead[j.ID].Equal(m.modified)
+	if !unchanged && t.CompletedAt == 0 && j.Delegation == "" {
 		// Summary pages omit commentary. Read only the newest turn, and
 		// discard a racing switch to a different turn. Progress is optional.
-		if !m.modified.IsZero() && a.watch.cardRead[j.ID].Equal(m.modified) {
-			return nil
-		}
 		page, err := a.codex.turnPage(ctx, j.Thread, "", 1, true, false)
 		if err != nil || len(page.Data) != 1 || page.Data[0].ID != t.ID || page.Data[0].CompletedAt != 0 {
 			return nil
 		}
 		t = page.Data[0]
 	}
-	card := cardProgress(previous.Title, t)
-	card.Dispatch = previous.Dispatch
-	card.Model = previous.Model
-	if card.Model == "" && (previous.StartedAt == 0 || t.CompletedAt != 0) {
-		card.Model = turnModel(ctx, m.rollout, t.ID)
+	card := previous
+	if !unchanged {
+		card = cardProgress(previous.Title, t)
+		card.Dispatch = previous.Dispatch
+		card.Model = previous.Model
+		if card.Model == "" && (previous.StartedAt == 0 || t.CompletedAt != 0) {
+			card.Model = turnModel(ctx, m.rollout, t.ID)
+		}
 	}
+	updateCardClock(&card, previous, time.Now().Unix())
 	updated := marshal(card)
 	if updated != body {
 		_, err = a.store.db.Exec(`UPDATE outbox SET body=?,state=CASE WHEN state='sent' THEN 'ready' ELSE state END,
