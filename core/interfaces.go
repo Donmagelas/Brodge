@@ -78,6 +78,9 @@ type ConversationCard struct {
 	LastProgressAt         int64 `json:",omitempty"`
 	Done, Failed           bool
 	TrackingLost           bool `json:",omitempty"`
+	Forwarded              bool `json:",omitempty"`
+	WaitingApproval        bool `json:",omitempty"`
+	NoResult               bool `json:",omitempty"`
 }
 
 type ConversationCardPlatform interface {

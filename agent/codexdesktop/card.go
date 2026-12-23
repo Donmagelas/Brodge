@@ -181,6 +181,12 @@ func (a *Agent) refreshCard(ctx context.Context, j job, t codexTurn, m threadMet
 		}
 	}
 	updateCardClock(&card, previous, time.Now().Unix())
+	if t.CompletedAt == 0 {
+		card.WaitingApproval = previous.WaitingApproval && card.LastProgressAt == previous.LastProgressAt
+	} else if j.Delegation == "" {
+		d, ok := dispatchFor(j, t)
+		card.Forwarded = ok && d.Tool == "send_message_to_thread"
+	}
 	updated := marshal(card)
 	if updated != body {
 		_, err = a.store.db.Exec(`UPDATE outbox SET body=?,state=CASE WHEN state='sent' THEN 'ready' ELSE state END,
@@ -209,6 +215,8 @@ func finishCard(tx *sql.Tx, jobID string, category string) error {
 		return err
 	}
 	card.Done, card.Failed = true, category != ""
+	card.WaitingApproval = false
+	card.NoResult = category == "no-result"
 	card.TrackingLost = card.Dispatch != "" && (category == "dispatch-unmatched" || category == "dispatch-ambiguous" || category == "thread-unreadable")
 	var id, kind, answer string
 	err = tx.QueryRow(`SELECT id,kind,body FROM outbox WHERE job=? AND (kind='result' OR kind LIKE 'result:%' OR kind LIKE 'media:%') ORDER BY rowid LIMIT 1`, jobID).Scan(&id, &kind, &answer)

@@ -274,6 +274,9 @@ func (a *Agent) watchThread(ctx context.Context, thread string, jobs []job) erro
 		}
 		delete(a.watch.readFail, j.ID)
 		if t.CompletedAt != 0 {
+			if err = a.observeApproval(j, t); err != nil {
+				return err
+			}
 			following, err := a.beginDelegation(j, t)
 			if err != nil {
 				return err
@@ -374,8 +377,13 @@ func (a *Agent) watchTurn(j job, t codexTurn, superseded bool, activity time.Tim
 		if r.Category != "" {
 			text = a.i18n.Tf(core.MsgDesktopError, r.Category, text)
 		}
-		if text == "" {
-			text = a.i18n.T(core.MsgDesktopEmpty)
+		if r.Category == "" && strings.TrimSpace(withoutThreadLinks(text)) == "" {
+			if d, ok := dispatchFor(j, t); ok && d.Tool == "send_message_to_thread" {
+				text = "已转达。"
+			} else {
+				r.Category = "no-result"
+				text = "本轮已结束，尚未收到任务结果。可以在这里追问进度。"
+			}
 		}
 		return a.finishResult(j, text, r.Category)
 	}

@@ -217,7 +217,9 @@ func (a *Agent) rejectMedia(app, tenant, message, source, platform string, cause
 }
 
 const privateMessageHeader = "【Brodge 飞书私聊】"
-const privateRoutingContext = privateMessageHeader + "\n按当前项目 AGENTS.md 里的“飞书私聊里怎么分工”处理。上下文里没有这段时，先读取工作目录的 AGENTS.md；项目未设置私聊分工时照常处理。"
+const privateRoutingPrefix = privateMessageHeader + "\n按当前项目 AGENTS.md 里的“飞书私聊里怎么分工”处理。上下文里没有这段时，先读取工作目录的 AGENTS.md；项目未设置私聊分工时照常处理。"
+const privateRoutingContext = privateRoutingPrefix + `
+新建执行会话自动跟踪。向已有会话传话、steer、补要求时，成功后直接确认送达，说明本轮其他操作结果。仅当用户明确要求跟踪或回传该会话本次执行结果时，在最终回复末尾单独一行写 ::brodge-track{threadId="实际会话ID"}，由 Brodge 跟踪。查进度直接回复。`
 const sharedHistoryContext = "\n本会话有其他飞书聊天的历史。追问已有任务时，请用户在本条私聊中提供自己的派单链接，再按链接处理。"
 
 // turnInput is the queued message: the text with one line per attachment,

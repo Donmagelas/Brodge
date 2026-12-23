@@ -40,10 +40,16 @@ func renderCard(c core.ConversationCard) string {
 	switch {
 	case c.TrackingLost:
 		color, status = "orange", "⚠️ 跟踪中断"
+	case c.NoResult:
+		color, status = "orange", "⚠️ 暂无结果"
 	case c.Failed:
 		color, status = "red", "❌ 执行失败"
+	case c.Done && c.Forwarded:
+		color, status = "green", "📨 已转达"
 	case c.Done:
 		color, status = "green", "✅ 已完成"
+	case c.WaitingApproval:
+		color, status = "orange", "⏸ 等待授权"
 	case c.Dispatch != "" && c.StartedAt == 0:
 		status = "📨 已派发"
 	case c.Dispatch != "":
@@ -53,7 +59,7 @@ func renderCard(c core.ConversationCard) string {
 	if !c.Done {
 		end = c.RefreshedAt
 	}
-	if c.StartedAt > 0 && end >= c.StartedAt {
+	if !c.WaitingApproval && c.StartedAt > 0 && end >= c.StartedAt {
 		status += " · " + (time.Duration(end-c.StartedAt) * time.Second).String()
 	}
 	if c.Title != "" {
@@ -81,6 +87,8 @@ func renderCard(c core.ConversationCard) string {
 	}
 	if c.Done {
 		elements = append(elements, element{"tag": "markdown", "content": c.Answer})
+	} else if c.WaitingApproval {
+		elements = append(elements, element{"tag": "div", "text": plain("请在 Mac 的 Codex 执行会话中确认授权。")})
 	} else if c.StepCount > 0 && c.LastProgressAt > 0 && c.RefreshedAt >= c.LastProgressAt {
 		age := c.RefreshedAt - c.LastProgressAt
 		progress := "刚刚有新进展"

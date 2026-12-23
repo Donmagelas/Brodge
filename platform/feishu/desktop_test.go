@@ -513,6 +513,22 @@ func TestCardShowsElapsedAndAgeOnlyWhileRunning(t *testing.T) {
 	}
 }
 
+func TestCardDistinguishesDeliveryApprovalAndMissingResult(t *testing.T) {
+	for _, tc := range []struct {
+		card core.ConversationCard
+		want string
+	}{
+		{core.ConversationCard{Done: true, Forwarded: true, Answer: "已恢复巡检"}, "已转达"},
+		{core.ConversationCard{StartedAt: 10, RefreshedAt: 3700, WaitingApproval: true}, "等待授权"},
+		{core.ConversationCard{Done: true, Failed: true, NoResult: true}, "暂无结果"},
+	} {
+		body := renderCard(tc.card)
+		if !strings.Contains(body, tc.want) || strings.Contains(body, "已完成") || strings.Contains(body, "1h1m30s") {
+			t.Fatal(body)
+		}
+	}
+}
+
 func TestDelegatedCardHidesDesktopReceipt(t *testing.T) {
 	card := core.ConversationCard{Title: "青柚", Dispatch: "[查看执行会话](codex://threads/local-id)"}
 	for _, status := range []string{"已派发", "执行中", "已完成", "跟踪中断"} {

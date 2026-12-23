@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"encoding/xml"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,16 +35,69 @@ func decodeDelegationItem(data []byte) *DelegationItem {
 	if json.Unmarshal(data, &item) != nil {
 		return nil
 	}
-	if (item.Server == "codex_app" && isDispatch(item.Tool)) || (item.Namespace == "codex_app" && isDispatch(item.Name)) {
+	if (item.Server == "codex_app" && (isDispatch(item.Tool) || item.Tool == "read_thread")) || (item.Namespace == "codex_app" && isDispatch(item.Name)) {
 		return &item
 	}
 	return nil
+}
+
+// A Desktop read_thread result can identify an approval wait. The separate
+// app-server's history alone cannot distinguish that state from quiet work.
+func (a *Agent) observeApproval(j job, t codexTurn) error {
+	for i := len(t.Items) - 1; i >= 0; i-- {
+		item := t.Items[i]
+		if item.Type != "mcpToolCall" || item.DelegationItem == nil || item.Server != "codex_app" || item.Tool != "read_thread" || item.Status != "completed" {
+			continue
+		}
+		var args struct{ ThreadID, HostID, Cursor string }
+		if json.Unmarshal(item.Arguments, &args) != nil || args.Cursor != "" || (args.HostID != "" && args.HostID != "local") {
+			continue
+		}
+		var snapshot struct {
+			Thread struct {
+				ID, HostID string
+				Status     struct {
+					Type        string
+					ActiveFlags []string
+				}
+			}
+			Turns []struct{ ID, Status string }
+		}
+		if !item.decodeResult(&snapshot) || snapshot.Thread.ID != args.ThreadID || snapshot.Thread.HostID != "local" || len(snapshot.Turns) == 0 || snapshot.Turns[0].Status != "inProgress" {
+			continue
+		}
+		if snapshot.Thread.Status.Type != "active" || snapshot.Turns[0].ID == "" {
+			continue
+		}
+		waiting := slices.Contains(snapshot.Thread.Status.ActiveFlags, "waitingOnApproval")
+		_, err := a.store.db.Exec(`UPDATE outbox SET body=json_set(body,'$.WaitingApproval',json(?)),
+			state=CASE WHEN state='sent' THEN 'ready' ELSE state END
+			WHERE kind='card' AND state IN ('ready','uncertain','sent') AND coalesce(json_extract(body,'$.WaitingApproval'),0)<>?
+			AND job IN (SELECT id FROM jobs WHERE origin=? AND thread=? AND state='running'
+			AND json_extract(nullif(delegation,''),'$.Thread')=? AND json_extract(nullif(delegation,''),'$.Turn')=?)`,
+			marshal(waiting), waiting, j.Origin, j.Thread, args.ThreadID, snapshot.Turns[0].ID)
+		if err != nil {
+			return err
+		}
+		// The most recent snapshot wins if the parent checked twice.
+		return nil
+	}
+	return nil
+}
+
+func (item *DelegationItem) decodeResult(out any) bool {
+	var result struct{ Content []struct{ Type, Text string } }
+	if json.Unmarshal(item.Result, &result) != nil || len(result.Content) != 1 || result.Content[0].Type != "text" {
+		return false
+	}
+	return json.Unmarshal([]byte(result.Content[0].Text), out) == nil
 }
 
 // Keep the original binding and turn intact. A worker restart resumes the
 // read-only lookup, never the create_thread or send_message_to_thread call.
 type delegation struct {
 	Thread, Turn, Tool, PromptHash string
+	ReceiptTurn                    string `json:",omitempty"` // Desktop may acknowledge a steer before it appears in history.
 	StartedAtMs                    int64
 }
 
@@ -54,7 +108,7 @@ func dispatchFor(j job, t codexTurn) (delegation, bool) {
 		switch item.Type {
 		case "userMessage":
 			users++
-			if item.ClientID != j.ClientMessage || len(item.Content) == 0 || !strings.HasPrefix(item.Content[0].Text, privateRoutingContext) {
+			if item.ClientID != j.ClientMessage || len(item.Content) == 0 || !strings.HasPrefix(item.Content[0].Text, privateRoutingPrefix) {
 				return delegation{}, false
 			}
 		case "mcpToolCall":
@@ -75,24 +129,20 @@ func dispatchFor(j job, t codexTurn) (delegation, bool) {
 		return delegation{}, false
 	}
 	var args struct{ Prompt, ThreadID, HostID string }
-	var result struct{ Content []struct{ Type, Text string } }
-	var receipt struct{ ThreadID, HostID string }
+	var receipt struct{ ThreadID, HostID, TurnID string }
 	if json.Unmarshal(call.Arguments, &args) != nil || args.Prompt == "" {
 		return delegation{}, false
 	}
-	if json.Unmarshal(call.Result, &result) != nil || len(result.Content) != 1 || result.Content[0].Type != "text" {
-		return delegation{}, false
-	}
-	if json.Unmarshal([]byte(result.Content[0].Text), &receipt) != nil || !idPattern.MatchString(receipt.ThreadID) || receipt.ThreadID == j.Thread {
+	if !call.decodeResult(&receipt) || !idPattern.MatchString(receipt.ThreadID) || receipt.ThreadID == j.Thread {
 		return delegation{}, false
 	}
 	if (receipt.HostID != "" && receipt.HostID != "local") || (args.HostID != "" && args.HostID != "local") {
 		return delegation{}, false
 	}
-	if call.Tool == "send_message_to_thread" && args.ThreadID != receipt.ThreadID {
+	if call.Tool == "send_message_to_thread" && (args.ThreadID != receipt.ThreadID || receipt.TurnID != "" && !idPattern.MatchString(receipt.TurnID)) {
 		return delegation{}, false
 	}
-	return delegation{Thread: receipt.ThreadID, Tool: call.Tool, PromptHash: digest([]byte(args.Prompt)), StartedAtMs: call.StartedAtMs}, true
+	return delegation{Thread: receipt.ThreadID, ReceiptTurn: receipt.TurnID, Tool: call.Tool, PromptHash: digest([]byte(args.Prompt)), StartedAtMs: call.StartedAtMs}, true
 }
 
 func (a *Agent) beginDelegation(j job, t codexTurn) (bool, error) {
@@ -101,9 +151,15 @@ func (a *Agent) beginDelegation(j job, t codexTurn) (bool, error) {
 		return false, nil
 	}
 	result := classify(t)
-	link := "codex://threads/" + d.Thread
-	if result.Category != "" || !strings.Contains(readableFinal(result.Text), link) || artifactLink.MatchString(result.Text) {
+	if result.Category != "" || artifactLink.MatchString(result.Text) {
 		return false, nil
+	}
+	if d.Tool == "send_message_to_thread" {
+		final := strings.TrimSpace(result.Text)
+		markers := trackingRequest.FindAllStringSubmatch(final, 2)
+		if len(markers) != 1 || markers[0][1] != d.Thread || !strings.HasSuffix(final, markers[0][0]) {
+			return false, nil
+		}
 	}
 	if len(strings.TrimSpace(desktopDirective.ReplaceAllString(result.Text, ""))) > 1800 {
 		return false, nil
@@ -113,6 +169,17 @@ func (a *Agent) beginDelegation(j job, t codexTurn) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
+	// A second request steering an already tracked turn gets its own receipt.
+	// The original card remains the single destination for that turn's result.
+	if d.ReceiptTurn != "" {
+		var tracked bool
+		err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM jobs WHERE state='running' AND origin=? AND delegation<>''
+			AND json_extract(nullif(delegation,''),'$.Thread')=? AND (json_extract(nullif(delegation,''),'$.Turn')=? OR json_extract(nullif(delegation,''),'$.ReceiptTurn')=?))`,
+			j.Origin, d.Thread, d.ReceiptTurn, d.ReceiptTurn).Scan(&tracked)
+		if err != nil || tracked {
+			return false, err
+		}
+	}
 	var body string
 	err = tx.QueryRow(`SELECT body FROM outbox WHERE job=? AND kind='card' AND state IN ('ready','uncertain','sent')`, j.ID).Scan(&body)
 	if err == sql.ErrNoRows {
@@ -136,26 +203,42 @@ func (a *Agent) beginDelegation(j job, t codexTurn) (bool, error) {
 	return true, tx.Commit()
 }
 
-func (d delegation) matches(parent string, t codexTurn) bool {
-	if t.ID == "" || (d.Turn != "" && d.Turn != t.ID) || len(t.Items) == 0 {
-		return false
+// A steer lands inside an existing turn. Only expose items after the
+// verified input. Further steers from this parent may extend the same work.
+func (d delegation) inputIndex(parent string, t codexTurn) int {
+	if t.ID == "" || (d.Turn != "" && d.Turn != t.ID) || (d.ReceiptTurn != "" && d.ReceiptTurn != t.ID) {
+		return -1
 	}
-	first := t.Items[0]
-	if first.Type != "functionCallOutput" || first.DelegationItem == nil || first.Namespace != "codex_app" || first.Name != d.Tool || first.StartedAtMs < d.StartedAtMs {
-		return false
-	}
-	// A merged input could contain an unrelated Desktop or IM request.
-	for _, item := range t.Items[1:] {
-		if item.Type == "userMessage" || (item.Type == "functionCallOutput" && item.DelegationItem != nil) {
-			return false
+	start := -1
+	for i, item := range t.Items {
+		if start < 0 && i > 0 && (d.ReceiptTurn == "" || d.Tool != "send_message_to_thread") {
+			return -1
+		}
+		if item.Type == "userMessage" && start >= 0 {
+			return -1
+		}
+		if item.Type != "functionCallOutput" || item.DelegationItem == nil {
+			continue
+		}
+		var input struct {
+			XMLName xml.Name `xml:"codex_delegation"`
+			Parent  string   `xml:"source_thread_id"`
+			Prompt  string   `xml:"input"`
+		}
+		if item.Namespace != "codex_app" || xml.Unmarshal([]byte(item.Output), &input) != nil || input.Parent != parent {
+			return -1
+		}
+		if start >= 0 {
+			if item.Name != "send_message_to_thread" {
+				return -1
+			}
+			continue
+		}
+		if item.Name == d.Tool && item.StartedAtMs >= d.StartedAtMs && digest([]byte(input.Prompt)) == d.PromptHash {
+			start = i
 		}
 	}
-	var input struct {
-		XMLName xml.Name `xml:"codex_delegation"`
-		Parent  string   `xml:"source_thread_id"`
-		Prompt  string   `xml:"input"`
-	}
-	return xml.Unmarshal([]byte(first.Output), &input) == nil && input.Parent == parent && digest([]byte(input.Prompt)) == d.PromptHash
+	return start
 }
 
 func (a *Agent) watchDelegation(ctx context.Context, j job) error {
@@ -214,15 +297,19 @@ func (a *Agent) findDelegatedTurn(ctx context.Context, parent string, d delegati
 			return match, superseded, false, err
 		}
 		t := page.Data[0]
-		if d.matches(parent, t) {
+		if start := d.inputIndex(parent, t); start >= 0 {
 			if match.ID != "" {
 				return codexTurn{}, false, true, nil
+			}
+			if start > 0 {
+				t.Items = t.Items[start:]
+				t.StartedAt = d.StartedAtMs / 1000
 			}
 			match = t
 			superseded = cursor != "" || (creating && page.NextCursor != "")
 		}
 		beforeDispatch := t.StartedAt > 0 && t.StartedAt < d.StartedAtMs/1000
-		if creating || t.ID == d.Turn || page.NextCursor == "" || page.NextCursor == cursor || beforeDispatch {
+		if creating || t.ID == d.Turn || t.ID == d.ReceiptTurn || page.NextCursor == "" || page.NextCursor == cursor || beforeDispatch {
 			return match, superseded, false, nil
 		}
 		cursor = page.NextCursor

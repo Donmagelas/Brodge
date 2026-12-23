@@ -27,10 +27,15 @@ const localThreadURL = `codex://threads/[A-Za-z0-9_-]+(?:\?hostId=local)?`
 
 var threadLink = regexp.MustCompile(`\[([^\]\n]*)\]\(<?` + localThreadURL + `>?\)|<?` + localThreadURL + `>?`)
 var createdThread = regexp.MustCompile(`:{1,2}created-thread\{[^}\n]*\}`)
+var internalDirective = regexp.MustCompile(`:{1,2}(?:browser-complete|brodge-track)\{(?:[^"}\n]|"(?:\\.|[^"\\])*")*\}`)
+var trackingRequest = regexp.MustCompile(`(?m)^::brodge-track\{threadId="([A-Za-z0-9_-]+)"\}[ \t]*\r?$`)
 
 // Strip Desktop routing metadata before splitting replies and creating the
 // optional Markdown attachment. Keep task names and ordinary web links.
 func withoutThreadLinks(text string) string {
+	if internalDirective.MatchString(text) {
+		text = strings.TrimSpace(internalDirective.ReplaceAllString(text, ""))
+	}
 	if !strings.Contains(text, "codex://threads/") && !strings.Contains(text, ":created-thread{") {
 		return text
 	}
